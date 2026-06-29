@@ -11,6 +11,8 @@ ARG UBUNTU_VERSION=26.04
 ARG XX_VERSION=1.10.0
 # renovate: datasource=github-tags depName=opencontainers/runc
 ARG RUNC_VERSION=v1.6.1
+# renovate: datasource=github-tags depName=cyphar/libpathrs
+ARG LIBPATHRS_VERSION=v0.2.7
 # renovate: datasource=github-tags depName=rootless-containers/rootlesskit
 ARG ROOTLESSKIT_VERSION=v3.4.0
 # renovate: datasource=docker depName=tonistiigi/binfmt versioning=regex:^buildkit-v(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)-(?<build>\d+)$
@@ -73,14 +75,29 @@ FROM gobuild-base AS runc
 WORKDIR $GOPATH/src/github.com/opencontainers/runc
 ARG RUNC_VERSION
 ADD --keep-git-dir=true "https://github.com/opencontainers/runc.git#$RUNC_VERSION" .
+ARG LIBPATHRS_VERSION
+ADD --keep-git-dir=true "https://github.com/cyphar/libpathrs.git#$LIBPATHRS_VERSION" libpathrs
 ARG TARGETPLATFORM
 # gcc is only installed for libgcc
 # lld has issues building static binaries for ppc so prefer ld for it
-RUN set -e; xx-apk add musl-dev gcc libseccomp-dev libseccomp-static; \
+# cargo and rust must be installed for the build (native) arch so the toolchain
+# can run while cross-compiling libpathrs; only the target libs go through xx-apk.
+# coreutils is needed for libpathrs install.sh (GNU mktemp --tmpdir, install -T)
+RUN set -e; apk add --no-cache cargo rust coreutils; \
+  xx-apk add musl-dev gcc libseccomp-dev libseccomp-static; \
   [ "$(xx-info arch)" != "ppc64le" ] || XX_CC_PREFER_LINKER=ld xx-clang --setup-target-triple
 RUN --mount=target=/root/.cache,type=cache <<EOT
   set -ex
-  CGO_ENABLED=1 xx-go build -mod=vendor -ldflags '-extldflags -static' -tags 'apparmor seccomp netgo cgo static_build osusergo' -o /usr/bin/runc ./
+  (
+    cd libpathrs
+    # Alpine's rustc names the riscv64 target riscv64-alpine-linux-musl,
+    # while xx-cargo defaults to the rustup-style riscv64gc-alpine-linux-musl.
+    export RISCV64_TARGET_ARCH=riscv64
+    CARGO=xx-cargo make release
+    DESTDIR="$(xx-info sysroot)" ./install.sh --prefix=/usr --rust-target="$(xx-cargo --print-target-triple)" --disable-dynamic
+  )
+  CGO_ENABLED=1 GO=xx-go make static
+  cp -a runc /usr/bin
   xx-verify --static /usr/bin/runc
   if [ "$(xx-info os)" = "linux" ] && ! xx-info is-cross; then /usr/bin/runc --version; fi
 EOT
