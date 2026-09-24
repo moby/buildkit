@@ -65,6 +65,7 @@ var schedulerTestSuite = []func(t *testing.T, opts SolverTestOptions){
 	testUnknownBuildID,
 	testStaleEdgeMerge,
 	testCacheMissStaleCompleteSharedDep,
+	testEdgeIndexDifferentInputs,
 }
 
 func RunSolverTests(t *testing.T, opts SolverTestOptions) {
@@ -4046,4 +4047,47 @@ func testCacheMissStaleCompleteSharedDep(t *testing.T, opt SolverTestOptions) {
 		execs, _ := run(t, scenario{holdBaseAlive: true, sameStepVertex: true, ignoreBase: true})
 		require.NotEqual(t, int64(0), execs, "A2 step must re-run: base is --no-cache, so its result key must not seed reuse")
 	})
+}
+
+func testEdgeIndexDifferentInputs(t *testing.T, opts SolverTestOptions) {
+	ctx := t.Context()
+	s := solver.NewSolver(solver.SolverOpt{
+		ResolveOpFunc: testOpResolver,
+		DefaultCache:  opts.NewCacheManager(t),
+	})
+	defer s.Close()
+
+	base := func(n string) solver.Edge {
+		return solver.Edge{Vertex: vtx(vtxOpt{name: "base" + n, cacheKeySeed: "base" + n, value: "base" + n})}
+	}
+	a := func(n string) solver.Edge {
+		return solver.Edge{Vertex: vtx(vtxOpt{name: "a" + n, cacheKeySeed: "a", value: "a" + n, inputs: []solver.Edge{base(n)}})}
+	}
+	chain := func(n string) solver.Edge {
+		b := solver.Edge{Vertex: vtx(vtxOpt{name: "b" + n, cacheKeySeed: "b", value: "b" + n, inputs: []solver.Edge{a(n)}})}
+		return solver.Edge{Vertex: vtx(vtxOpt{name: "c" + n, cacheKeySeed: "c", value: "c" + n, inputs: []solver.Edge{b}})}
+	}
+
+	// cache A on both bases
+	for _, n := range []string{"1", "2"} {
+		j, err := s.NewJob("prime" + n)
+		require.NoError(t, err)
+		_, err = j.Build(ctx, a(n))
+		require.NoError(t, err)
+		require.NoError(t, j.Discard())
+	}
+
+	j1, err := s.NewJob("j1")
+	require.NoError(t, err)
+	defer j1.Discard() // keep job1's edges in the index
+	res, err := j1.Build(ctx, chain("1"))
+	require.NoError(t, err)
+	require.Equal(t, "c1", unwrap(res))
+
+	j2, err := s.NewJob("j2")
+	require.NoError(t, err)
+	defer j2.Discard()
+	res, err = j2.Build(ctx, chain("2"))
+	require.NoError(t, err)
+	require.Equal(t, "c2", unwrap(res))
 }
