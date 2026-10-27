@@ -1,7 +1,6 @@
 package integration
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -13,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/shlex"
 	"github.com/moby/buildkit/util/bklog"
@@ -21,8 +19,6 @@ import (
 )
 
 const buildkitdConfigFile = "buildkitd.toml"
-
-const maxSandboxTimeout = 5 * time.Minute
 
 type sandbox struct {
 	Backend
@@ -200,9 +196,10 @@ func RootlessSupported(uid int) bool {
 func PrintLogs(logs map[string]*bytes.Buffer, f func(args ...any)) {
 	for name, l := range logs {
 		f(name)
-		s := bufio.NewScanner(l)
-		for s.Scan() {
-			f(s.Text())
+		// Read directly from the buffer so long lines cannot truncate later logs.
+		for l.Len() > 0 {
+			line, _ := l.ReadString('\n')
+			f(strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"))
 		}
 	}
 }
