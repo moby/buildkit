@@ -200,7 +200,7 @@ func PrepareMounts(ctx context.Context, mm *mounts.MountManager, cm cache.Manage
 
 		// if mount is based on input validate and load it
 		if m.Input != int64(opspb.Empty) {
-			if int(m.Input) >= len(refs) {
+			if m.Input < 0 || int(m.Input) >= len(refs) {
 				return p, errors.Errorf("missing input %d", m.Input)
 			}
 			ref = refs[int(m.Input)].ImmutableRef

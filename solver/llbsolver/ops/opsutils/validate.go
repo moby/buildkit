@@ -37,7 +37,9 @@ func Validate(op *pb.Op) error {
 		for _, m := range op.Exec.Mounts {
 			if m.Dest == pb.RootMount {
 				isRoot = true
-				break
+			}
+			if m.Input < 0 && m.Input != int64(pb.Empty) {
+				return errors.Errorf("invalid exec op mount input index %d", m.Input)
 			}
 		}
 		if !isRoot {
