@@ -59,6 +59,7 @@ var allTests = []func(t *testing.T, sb integration.Sandbox){
 	testCallDiskUsage,
 
 	// client_exec_test.go
+	testExecNegativeMountInput,
 	testCgroupParent,
 	testLinuxResources,
 	testPassthroughOp,

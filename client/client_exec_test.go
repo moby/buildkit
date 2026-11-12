@@ -19,6 +19,73 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testExecNegativeMountInput submits an ExecOp whose non-root TMPFS mount has a
+// negative, non-sentinel Input index. Special mounts (TMPFS/SECRET/SSH) skip
+// the dependency index validation in getMountDeps, so an out-of-range negative
+// index reaches PrepareMounts and panics the solver goroutine, crashing the
+// daemon. The build must return an error and the daemon must stay alive.
+func testExecNegativeMountInput(t *testing.T, sb integration.Sandbox) {
+	integration.SkipOnPlatform(t, "windows")
+
+	c, err := New(sb.Context(), sb.Address())
+	require.NoError(t, err)
+	defer c.Close()
+
+	es := llb.Image("busybox:latest").
+		Run(llb.Shlex("echo negative-mount-input"))
+	es.AddMount("/tmptgt", llb.Scratch(), llb.Tmpfs())
+
+	def, err := es.Root().Marshal(sb.Context())
+	require.NoError(t, err)
+
+	var patched bool
+	digestMap := map[digest.Digest]digest.Digest{}
+	for i, dt := range def.Def {
+		oldDigest := digest.FromBytes(dt)
+		var op pb.Op
+		require.NoError(t, op.UnmarshalVT(dt))
+		changed := false
+
+		for j, input := range op.Inputs {
+			if newDigest, ok := digestMap[digest.Digest(input.Digest)]; ok {
+				op.Inputs[j].Digest = string(newDigest)
+				changed = true
+			}
+		}
+
+		if execOp := op.GetExec(); execOp != nil {
+			for _, m := range execOp.Mounts {
+				if m.MountType == pb.MountType_TMPFS {
+					m.Input = -2
+					patched = true
+					changed = true
+				}
+			}
+		}
+
+		if changed {
+			newDt, err := op.MarshalVT()
+			require.NoError(t, err)
+			def.Def[i] = newDt
+
+			newDigest := digest.FromBytes(newDt)
+			digestMap[oldDigest] = newDigest
+			if meta, ok := def.Metadata[oldDigest]; ok {
+				delete(def.Metadata, oldDigest)
+				def.Metadata[newDigest] = meta
+			}
+		}
+	}
+	require.True(t, patched)
+
+	_, err = c.Solve(sb.Context(), def, SolveOpt{}, nil)
+	require.ErrorContains(t, err, "invalid exec op mount input index")
+
+	// The daemon must still be responsive after the malformed request.
+	_, err = c.DiskUsage(sb.Context())
+	require.NoError(t, err)
+}
+
 func testCgroupParent(t *testing.T, sb integration.Sandbox) {
 	if sb.Rootless() {
 		t.SkipNow()
