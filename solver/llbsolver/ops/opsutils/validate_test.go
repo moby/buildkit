@@ -14,6 +14,42 @@ func TestValidateDiffNilInputs(t *testing.T) {
 	require.NoError(t, Validate(&pb.Op{Op: &pb.Op_Diff{Diff: &pb.DiffOp{Lower: &pb.LowerDiffInput{Input: -1}, Upper: &pb.UpperDiffInput{Input: -1}}}}))
 }
 
+func TestValidateExecMountInput(t *testing.T) {
+	execOp := func(inputs []*pb.Input, mounts []*pb.Mount) *pb.Op {
+		return &pb.Op{
+			Inputs: inputs,
+			Op: &pb.Op_Exec{Exec: &pb.ExecOp{
+				Meta:   &pb.Meta{Args: []string{"sh"}},
+				Mounts: mounts,
+			}},
+		}
+	}
+	rootMount := &pb.Mount{Dest: pb.RootMount, Input: int64(pb.Empty)}
+
+	// negative, non-sentinel input must be rejected at load for any mount type,
+	// including special mounts that skip the index check in getMountDeps.
+	for _, mt := range []pb.MountType{pb.MountType_TMPFS, pb.MountType_SECRET, pb.MountType_SSH, pb.MountType_BIND} {
+		require.ErrorContains(t, Validate(execOp(nil, []*pb.Mount{
+			rootMount,
+			{Dest: "/mnt", MountType: mt, Input: -2},
+		})), "invalid exec op mount input index", "mount type %s", mt)
+	}
+
+	// the Empty sentinel and a valid in-range input must be accepted.
+	require.NoError(t, Validate(execOp([]*pb.Input{{}}, []*pb.Mount{
+		{Dest: pb.RootMount, MountType: pb.MountType_BIND, Input: 0},
+		{Dest: "/mnt", MountType: pb.MountType_TMPFS, Input: int64(pb.Empty)},
+	})))
+
+	// NewExecOp calls Validate with only Op set (no Inputs), so the upper
+	// bound is not known at this point and must not be enforced here; a
+	// non-negative input must still be accepted. The upper bound is checked at
+	// runtime by getMountDeps and PrepareMounts.
+	require.NoError(t, Validate(execOp(nil, []*pb.Mount{
+		{Dest: pb.RootMount, MountType: pb.MountType_BIND, Input: 0},
+	})))
+}
+
 func TestValidateSourceInputCount(t *testing.T) {
 	require.ErrorContains(t, Validate(&pb.Op{
 		Inputs: []*pb.Input{{}},
