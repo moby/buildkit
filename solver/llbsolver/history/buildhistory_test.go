@@ -6,8 +6,10 @@ import (
 	"encoding/binary"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/containerd/containerd/v2/core/leases"
 	ctdmetadata "github.com/containerd/containerd/v2/core/metadata"
 	"github.com/containerd/containerd/v2/defaults"
 	"github.com/containerd/containerd/v2/plugins/content/local"
@@ -197,6 +199,8 @@ func TestDeleteAfterHistoryReaderExits(t *testing.T) {
 	require.NoError(t, h.Listen(ctx, &controlapi.BuildHistoryRequest{Ref: ref, EarlyExit: true}, func(*controlapi.BuildHistoryEvent) error {
 		return nil
 	}))
+	sub := h.ps.Subscribe()
+	defer sub.close()
 	require.Empty(t, h.refs)
 	require.NoError(t, h.Delete(ctx, ref))
 	require.Empty(t, h.deleted)
@@ -207,4 +211,82 @@ func TestDeleteAfterHistoryReaderExits(t *testing.T) {
 	leases, err := h.hLeaseManager.List(ctx)
 	require.NoError(t, err)
 	require.Empty(t, leases)
+	require.Error(t, h.Delete(ctx, ref))
+	require.Len(t, sub.ch, 1)
+	require.Equal(t, controlapi.BuildHistoryEventType_DELETED, (<-sub.ch).Type)
+}
+
+func TestDeletedActiveBuildDoesNotReappear(t *testing.T) {
+	h := newTestHistoryQueue(t)
+	ctx := t.Context()
+	record := &controlapi.BuildHistoryRecord{Ref: "active"}
+	require.NoError(t, h.Update(ctx, &controlapi.BuildHistoryEvent{Type: controlapi.BuildHistoryEventType_STARTED, Record: record}))
+	sub := h.ps.Subscribe()
+	defer sub.close()
+	require.NoError(t, h.Listen(ctx, &controlapi.BuildHistoryRequest{Ref: record.Ref, EarlyExit: true}, func(*controlapi.BuildHistoryEvent) error {
+		return h.Delete(ctx, record.Ref)
+	}))
+	require.Contains(t, h.deleted, record.Ref)
+	require.Equal(t, controlapi.BuildHistoryEventType_DELETED, (<-sub.ch).Type)
+	require.NoError(t, h.Update(ctx, &controlapi.BuildHistoryEvent{Type: controlapi.BuildHistoryEventType_COMPLETE, Record: record}))
+	require.Empty(t, sub.ch)
+	require.NoError(t, h.Listen(ctx, &controlapi.BuildHistoryRequest{EarlyExit: true}, func(*controlapi.BuildHistoryEvent) error {
+		t.Fatal("deleted build reappeared on completion")
+		return nil
+	}))
+	require.Empty(t, h.deleted)
+}
+
+func TestDeleteWithHistoryReader(t *testing.T) {
+	h := newTestHistoryQueue(t)
+	const ref = "build"
+	require.NoError(t, h.Update(t.Context(), &controlapi.BuildHistoryEvent{
+		Type:   controlapi.BuildHistoryEventType_COMPLETE,
+		Record: &controlapi.BuildHistoryRecord{Ref: ref},
+	}))
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		var events []controlapi.BuildHistoryEventType
+		done := make(chan error, 1)
+		go func() {
+			done <- h.Listen(ctx, &controlapi.BuildHistoryRequest{}, func(e *controlapi.BuildHistoryEvent) error {
+				events = append(events, e.Type)
+				return nil
+			})
+		}()
+		synctest.Wait()
+		require.Equal(t, []controlapi.BuildHistoryEventType{controlapi.BuildHistoryEventType_COMPLETE}, events)
+
+		require.NoError(t, h.Listen(ctx, &controlapi.BuildHistoryRequest{Ref: ref, EarlyExit: true}, func(*controlapi.BuildHistoryEvent) error {
+			require.NoError(t, h.Delete(ctx, ref))
+			require.NoError(t, h.Delete(ctx, ref))
+			require.NoError(t, h.UpdateRef(ctx, ref, func(r *controlapi.BuildHistoryRecord) error {
+				r.Pinned = true
+				return nil
+			}))
+			synctest.Wait()
+			require.Equal(t, []controlapi.BuildHistoryEventType{
+				controlapi.BuildHistoryEventType_COMPLETE,
+				controlapi.BuildHistoryEventType_DELETED,
+			}, events)
+			require.NoError(t, h.Listen(ctx, &controlapi.BuildHistoryRequest{EarlyExit: true}, func(*controlapi.BuildHistoryEvent) error {
+				t.Fatal("deleted record appeared in a fresh history listing")
+				return nil
+			}))
+			// Deferred deletion must still remove the record if its lease is gone.
+			return h.hLeaseManager.Delete(ctx, leases.Lease{ID: h.leaseID(ref)})
+		}))
+		synctest.Wait()
+		require.Len(t, events, 2)
+		require.Empty(t, h.refs)
+		require.Empty(t, h.deleted)
+		require.NoError(t, h.opt.DB.View(func(tx *bolt.Tx) error {
+			require.Nil(t, tx.Bucket([]byte(recordsBucket)).Get([]byte(ref)))
+			return nil
+		}))
+		cancel(nil)
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
 }
