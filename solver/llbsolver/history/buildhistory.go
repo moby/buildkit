@@ -35,8 +35,9 @@ import (
 )
 
 const (
-	recordsBucket = "_records"
-	versionBucket = "_version"
+	recordsBucket      = "_records"
+	versionBucket      = "_version"
+	readerLeasesBucket = "_readerleases"
 )
 
 type QueueOpt struct {
@@ -50,16 +51,26 @@ type QueueOpt struct {
 
 type Queue struct {
 	// mu protects active, refs and deleted maps
-	mu            sync.Mutex
-	initOnce      sync.Once
-	opt           QueueOpt
-	ps            *pubsub[*controlapi.BuildHistoryEvent]
-	active        map[string]*controlapi.BuildHistoryRecord
-	finalizers    map[string]*finalizer
-	refs          map[string]int
-	deleted       map[string]struct{}
-	hContentStore *containerdsnapshot.Store
-	hLeaseManager *leaseutil.Manager
+	mu                  sync.Mutex
+	initOnce            sync.Once
+	opt                 QueueOpt
+	ps                  *pubsub[*controlapi.BuildHistoryEvent]
+	active              map[string]*controlapi.BuildHistoryRecord
+	finalizers          map[string]*finalizer
+	refs                map[string]map[*historyReader]struct{}
+	deleted             map[string]*readerLease // pending deletes and their pin, if allocated
+	pendingReaderLeases []leases.Lease          // no live readers; protected by mu
+	hContentStore       *containerdsnapshot.Store
+	hLeaseManager       *leaseutil.Manager
+}
+
+type historyReader struct {
+	pins []*readerLease
+}
+
+type readerLease struct {
+	lease leases.Lease
+	users int
 }
 
 // finalizer controls completion of saving traces for a
@@ -133,8 +144,8 @@ func NewQueue(opt QueueOpt) (*Queue, error) {
 			m: map[*channel[*controlapi.BuildHistoryEvent]]struct{}{},
 		},
 		active:     map[string]*controlapi.BuildHistoryRecord{},
-		refs:       map[string]int{},
-		deleted:    map[string]struct{}{},
+		refs:       map[string]map[*historyReader]struct{}{},
+		deleted:    map[string]*readerLease{},
 		finalizers: map[string]*finalizer{},
 	}
 
@@ -146,6 +157,11 @@ func NewQueue(opt QueueOpt) (*Queue, error) {
 	}
 	h.hContentStore = h.opt.ContentStore.WithNamespace(ns + "_history")
 	h.hLeaseManager = h.opt.LeaseManager.WithNamespace(ns + "_history")
+
+	// Readers from a previous daemon cannot still hold their leases.
+	if err := h.loadPendingReaderLeases(); err != nil {
+		return nil, err
+	}
 
 	// v2 migration: all records need to be on isolated containerd ns from rest of buildkit
 	needsMigration := false
@@ -174,6 +190,7 @@ func NewQueue(opt QueueOpt) (*Queue, error) {
 	go func() {
 		h.clearOrphans()
 		for {
+			h.retryReaderLeases(context.Background())
 			h.gc()
 			time.Sleep(120 * time.Second)
 		}
@@ -239,13 +256,10 @@ func (h *Queue) gc() error {
 		return -a.CompletedAt.AsTime().Compare(b.CompletedAt.AsTime())
 	})
 
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	now := time.Now()
 	for _, r := range records[maxEntries:] {
 		if now.Add(-h.opt.CleanConfig.MaxAge.Duration).After(r.CompletedAt.AsTime()) {
-			if _, err := h.delete(r.Ref); err != nil {
+			if err := h.deleteCandidate(r); err != nil {
 				return err
 			}
 		}
@@ -282,12 +296,9 @@ func (h *Queue) clearOrphans() error {
 		return nil
 	}
 
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	for _, r := range records {
 		bklog.G(ctx).Warnf("deleting build record %s due to missing blobs", r.Ref)
-		if _, err := h.delete(r.Ref); err != nil {
+		if err := h.deleteCandidate(r); err != nil {
 			return err
 		}
 	}
@@ -295,31 +306,175 @@ func (h *Queue) clearOrphans() error {
 	return nil
 }
 
-func (h *Queue) delete(ref string) (bool, error) {
-	if _, ok := h.refs[ref]; ok {
-		h.deleted[ref] = struct{}{}
-		return false, nil
+// Recheck the record after the maintenance scan. A solve can reuse its ref
+// or a client can pin the record before we acquire the queue lock.
+func (h *Queue) deleteCandidate(candidate *controlapi.BuildHistoryRecord) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.active[candidate.Ref] != nil {
+		return nil
 	}
-	delete(h.deleted, ref)
-	h.ps.Send(&controlapi.BuildHistoryEvent{
-		Type:   controlapi.BuildHistoryEventType_DELETED,
-		Record: &controlapi.BuildHistoryRecord{Ref: ref},
-	})
-	if err := h.opt.DB.Update(func(tx *bolt.Tx) error {
+	current, err := h.readRecord(candidate.Ref)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !proto.Equal(current, candidate) {
+		return nil
+	}
+	_, err = h.delete(candidate.Ref)
+	return err
+}
+
+func (h *Queue) delete(ref string) (bool, error) {
+	_, pending := h.deleted[ref]
+	held := h.refs[ref] != nil || h.active[ref] != nil
+	if held {
+		if pending {
+			return false, nil
+		}
+		h.deleted[ref] = nil
+	} else {
+		if err := h.deleteRecord(ref); err != nil {
+			return false, err
+		}
+		delete(h.deleted, ref)
+	}
+	if !pending {
+		// Notify listeners when the record disappears from history, even if
+		// a reader is still holding its lease.
+		h.ps.Send(&controlapi.BuildHistoryEvent{
+			Type:   controlapi.BuildHistoryEventType_DELETED,
+			Record: &controlapi.BuildHistoryRecord{Ref: ref},
+		})
+	}
+	return !held, nil
+}
+
+func (h *Queue) deleteRecord(ref string) error {
+	return h.opt.DB.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(recordsBucket))
 		if b == nil {
 			return errors.Wrapf(os.ErrNotExist, "failed to retrieve bucket %s", recordsBucket)
 		}
-		err1 := b.Delete([]byte(ref))
-		err2 := h.hLeaseManager.Delete(context.TODO(), leases.Lease{ID: h.leaseID(ref)})
-		if err1 != nil {
-			return err1
+		if err := b.Delete([]byte(ref)); err != nil {
+			return err
 		}
-		return err2
-	}); err != nil {
-		return false, err
+		err := h.hLeaseManager.Delete(context.TODO(), leases.Lease{ID: h.leaseID(ref)})
+		if _, pending := h.deleted[ref]; pending && cerrdefs.IsNotFound(err) {
+			// The lease may already be gone when retrying deferred cleanup.
+			return nil
+		}
+		return err
+	})
+}
+
+// retireRecord frees the canonical record and lease for a new build using
+// the same ref. Existing readers still need the old blobs until they exit.
+func (h *Queue) retireRecord(ctx context.Context, ref string) error {
+	readers := h.refs[ref]
+	if readers != nil {
+		resources, err := h.hLeaseManager.ListResources(ctx, leases.Lease{ID: h.leaseID(ref)})
+		if err != nil && !cerrdefs.IsNotFound(err) {
+			return err
+		}
+		if len(resources) > 0 {
+			pin := h.deleted[ref]
+			if pin == nil {
+				l, err := h.createReaderLease(ctx)
+				if err != nil {
+					return err
+				}
+				pin = &readerLease{lease: l, users: len(readers)}
+				h.deleted[ref] = pin
+				for r := range readers {
+					r.pins = append(r.pins, pin)
+				}
+			}
+			// A pending record may gain resources between retirement attempts.
+			for _, r := range resources {
+				if err := h.hLeaseManager.AddResource(ctx, pin.lease, r); err != nil {
+					return err
+				}
+			}
+		}
 	}
-	return true, nil
+	if err := h.deleteRecord(ref); err != nil {
+		return err
+	}
+	delete(h.deleted, ref)
+	return nil
+}
+
+func (h *Queue) createReaderLease(ctx context.Context) (leases.Lease, error) {
+	pin := leases.Lease{ID: "history_reader_" + identity.NewID()}
+	// Record ownership before creating the lease so restart can finish cleanup.
+	if err := h.opt.DB.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(readerLeasesBucket))
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(pin.ID), nil)
+	}); err != nil {
+		return leases.Lease{}, err
+	}
+	if _, err := h.hLeaseManager.Create(ctx, leases.WithID(pin.ID)); err != nil {
+		h.pendingReaderLeases = append(h.pendingReaderLeases, pin)
+		return leases.Lease{}, err
+	}
+	return pin, nil
+}
+
+// Only call during startup, before any readers can acquire a pin.
+func (h *Queue) loadPendingReaderLeases() error {
+	return h.opt.DB.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(readerLeasesBucket))
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(k, _ []byte) error {
+			h.pendingReaderLeases = append(h.pendingReaderLeases, leases.Lease{ID: string(k)})
+			return nil
+		})
+	})
+}
+
+func (h *Queue) retryReaderLeases(ctx context.Context) {
+	h.mu.Lock()
+	pins := h.pendingReaderLeases
+	h.pendingReaderLeases = nil
+	h.mu.Unlock()
+	h.releaseReaderLeases(ctx, pins)
+}
+
+// Call outside h.mu: content collection can block on the worker.
+func (h *Queue) releaseReaderLeases(ctx context.Context, pins []leases.Lease) {
+	ctx = context.WithoutCancel(ctx)
+	var collect bool
+	for _, pin := range pins {
+		err := h.hLeaseManager.Delete(ctx, pin)
+		if err == nil || cerrdefs.IsNotFound(err) {
+			removed := err == nil
+			err = h.opt.DB.Update(func(tx *bolt.Tx) error {
+				return tx.Bucket([]byte(readerLeasesBucket)).Delete([]byte(pin.ID))
+			})
+			// A previous deletion may have succeeded before its reply was lost.
+			collect = collect || removed || err == nil
+		}
+		if err != nil {
+			bklog.G(ctx).WithError(err).Warnf("failed to release history reader lease %s", pin.ID)
+			h.mu.Lock()
+			h.pendingReaderLeases = append(h.pendingReaderLeases, pin)
+			h.mu.Unlock()
+		}
+	}
+	if collect {
+		if err := h.opt.GarbageCollect(ctx); err != nil {
+			bklog.G(ctx).WithError(err).Warn("failed to collect content after releasing history reader leases")
+		}
+	}
 }
 
 func (h *Queue) init() error {
@@ -363,10 +518,7 @@ func (h *Queue) addResource(ctx context.Context, l leases.Lease, desc *controlap
 	})
 }
 
-func (h *Queue) UpdateRef(ctx context.Context, ref string, upt func(r *controlapi.BuildHistoryRecord) error) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
+func (h *Queue) readRecord(ref string) (*controlapi.BuildHistoryRecord, error) {
 	var br controlapi.BuildHistoryRecord
 	if err := h.opt.DB.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(recordsBucket))
@@ -383,10 +535,22 @@ func (h *Queue) UpdateRef(ctx context.Context, ref string, upt func(r *controlap
 		}
 		return nil
 	}); err != nil {
+		return nil, err
+	}
+
+	return &br, nil
+}
+
+func (h *Queue) UpdateRef(ctx context.Context, ref string, upt func(r *controlapi.BuildHistoryRecord) error) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	br, err := h.readRecord(ref)
+	if err != nil {
 		return err
 	}
 
-	if err := upt(&br); err != nil {
+	if err := upt(br); err != nil {
 		return err
 	}
 	br.Generation++
@@ -395,34 +559,20 @@ func (h *Queue) UpdateRef(ctx context.Context, ref string, upt func(r *controlap
 		return errors.New("invalid ref change")
 	}
 
-	if err := h.update(ctx, &br); err != nil {
+	if err := h.update(ctx, br); err != nil {
 		return err
 	}
-	h.ps.Send(&controlapi.BuildHistoryEvent{
+	h.sendUpdate(&controlapi.BuildHistoryEvent{
 		Type:   controlapi.BuildHistoryEventType_COMPLETE,
-		Record: &br,
+		Record: br,
 	})
 	return nil
 }
 
 func (h *Queue) Status(ctx context.Context, ref string, st chan<- *client.SolveStatus) error {
 	h.init()
-	var br controlapi.BuildHistoryRecord
-	if err := h.opt.DB.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(recordsBucket))
-		if b == nil {
-			return errors.Wrapf(os.ErrNotExist, "failed to retrieve bucket %s", recordsBucket)
-		}
-		dt := b.Get([]byte(ref))
-		if dt == nil {
-			return errors.Wrapf(os.ErrNotExist, "failed to retrieve ref %s", ref)
-		}
-
-		if err := br.UnmarshalVT(dt); err != nil {
-			return errors.Wrapf(err, "failed to unmarshal build record %s", ref)
-		}
-		return nil
-	}); err != nil {
+	br, err := h.readRecord(ref)
+	if err != nil {
 		return err
 	}
 
@@ -593,16 +743,25 @@ func (h *Queue) Update(ctx context.Context, e *controlapi.BuildHistoryEvent) err
 	e = e.CloneVT()
 
 	if e.Type == controlapi.BuildHistoryEventType_STARTED {
+		if _, pending := h.deleted[e.Record.Ref]; pending {
+			if err := h.retireRecord(ctx, e.Record.Ref); err != nil {
+				return err
+			}
+		}
 		h.active[e.Record.Ref] = e.Record
-		h.ps.Send(e)
+		h.sendUpdate(e)
 	}
 
 	if e.Type == controlapi.BuildHistoryEventType_COMPLETE {
 		delete(h.active, e.Record.Ref)
+		if _, pending := h.deleted[e.Record.Ref]; pending && h.refs[e.Record.Ref] == nil {
+			_, err := h.delete(e.Record.Ref)
+			return err
+		}
 		if err := h.update(ctx, e.Record); err != nil {
 			return err
 		}
-		h.ps.Send(e)
+		h.sendUpdate(e)
 	}
 	return nil
 }
@@ -647,6 +806,13 @@ func (h *Queue) OpenBlobWriter(ctx context.Context, mt string) (_ *Writer, err e
 		w:     w,
 		dgstr: digest.Canonical.Digester(),
 	}, nil
+}
+
+// sendUpdate must be called with h.mu held.
+func (h *Queue) sendUpdate(e *controlapi.BuildHistoryEvent) {
+	if _, deleted := h.deleted[e.Record.Ref]; !deleted {
+		h.ps.Send(e)
+	}
 }
 
 type Writer struct {
@@ -809,8 +975,6 @@ func (h *Queue) Listen(ctx context.Context, req *controlapi.BuildHistoryRequest,
 	h.init()
 
 	h.mu.Lock()
-	sub := h.ps.Subscribe()
-	defer sub.close()
 
 	if req.Ref != "" {
 		if _, ok := h.deleted[req.Ref]; ok {
@@ -818,22 +982,39 @@ func (h *Queue) Listen(ctx context.Context, req *controlapi.BuildHistoryRequest,
 			return errors.Wrapf(os.ErrNotExist, "ref %s is deleted", req.Ref)
 		}
 
-		h.refs[req.Ref]++
+		readers := h.refs[req.Ref]
+		if readers == nil {
+			readers = make(map[*historyReader]struct{})
+			h.refs[req.Ref] = readers
+		}
+		reader := new(historyReader)
+		readers[reader] = struct{}{}
 		defer func() {
 			h.mu.Lock()
-			defer h.mu.Unlock()
-			h.refs[req.Ref]--
-			if h.refs[req.Ref] > 0 {
-				return
-			}
-			delete(h.refs, req.Ref)
-			if _, pending := h.deleted[req.Ref]; pending {
-				if _, err := h.delete(req.Ref); err != nil {
-					bklog.G(ctx).WithError(err).Warnf("failed to delete history record %s", req.Ref)
+			var release []leases.Lease
+			for _, pin := range reader.pins {
+				pin.users--
+				if pin.users == 0 {
+					release = append(release, pin.lease)
 				}
 			}
+			delete(readers, reader)
+			if len(readers) == 0 {
+				delete(h.refs, req.Ref)
+				if _, pending := h.deleted[req.Ref]; pending {
+					if _, err := h.delete(req.Ref); err != nil {
+						bklog.G(ctx).WithError(err).Warnf("failed to delete history record %s", req.Ref)
+					}
+				}
+			}
+			h.mu.Unlock()
+			h.releaseReaderLeases(ctx, release)
 		}()
 	}
+
+	// Unsubscribe before reader cleanup, which can block on content collection.
+	sub := h.ps.Subscribe()
+	defer sub.close()
 
 	// make a copy of events for active builds so we don't keep a lock during grpc send
 	actives := make([]*controlapi.BuildHistoryEvent, 0, len(h.active))
@@ -851,16 +1032,8 @@ func (h *Queue) Listen(ctx context.Context, req *controlapi.BuildHistoryRequest,
 		})
 	}
 
-	h.mu.Unlock()
-
-	for _, e := range actives {
-		if err := f(e); err != nil {
-			return err
-		}
-	}
-
+	var events []*controlapi.BuildHistoryEvent
 	if !req.ActiveOnly {
-		events := []*controlapi.BuildHistoryEvent{}
 		if err := h.opt.DB.View(func(tx *bolt.Tx) error {
 			b := tx.Bucket([]byte(recordsBucket))
 			if b == nil {
@@ -868,6 +1041,9 @@ func (h *Queue) Listen(ctx context.Context, req *controlapi.BuildHistoryRequest,
 			}
 			return b.ForEach(func(key, dt []byte) error {
 				if req.Ref != "" && req.Ref != string(key) {
+					return nil
+				}
+				if _, deleted := h.deleted[string(key)]; deleted {
 					return nil
 				}
 				var br controlapi.BuildHistoryRecord
@@ -881,17 +1057,19 @@ func (h *Queue) Listen(ctx context.Context, req *controlapi.BuildHistoryRequest,
 				return nil
 			})
 		}); err != nil {
+			h.mu.Unlock()
 			return err
 		}
-		// filter out records that have been marked for deletion
-		h.mu.Lock()
-		for i, e := range events {
-			if _, ok := h.deleted[e.Record.Ref]; ok {
-				events[i] = nil
-			}
-		}
-		h.mu.Unlock()
+	}
+	h.mu.Unlock()
 
+	for _, e := range actives {
+		if err := f(e); err != nil {
+			return err
+		}
+	}
+
+	if !req.ActiveOnly {
 		events, err := filterHistoryEvents(events, req.Filter, req.Limit)
 		if err != nil {
 			return err
