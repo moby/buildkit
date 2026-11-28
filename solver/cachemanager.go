@@ -17,14 +17,19 @@ import (
 
 // NewInMemoryCacheManager creates a new in-memory cache manager
 func NewInMemoryCacheManager() CacheManager {
-	return NewCacheManager(context.TODO(), identity.NewID(), NewInMemoryCacheStorage(), NewInMemoryResultStorage())
+	return NewKeyValueCacheManager(context.TODO(), identity.NewID(), NewInMemoryCacheStorage(), NewInMemoryResultStorage())
 }
 
-// NewCacheManager creates a new cache manager with specific storage backend
-func NewCacheManager(ctx context.Context, id string, storage CacheKeyStorage, results CacheResultStorage) CacheManager {
+// NewKeyValueCacheManager creates a new cache manager with specific storage backend
+func NewKeyValueCacheManager(ctx context.Context, id string, storage CacheKeyStorage, results CacheResultStorage) CacheManager {
+	s := newKvCacheStorage(storage, results)
+	return NewCacheManager(ctx, id, s)
+}
+
+func NewCacheManager(ctx context.Context, id string, storage CacheStorage) CacheManager {
 	cm := &cacheManager{
 		id:      id,
-		storage: newKvCacheStorage(storage, results),
+		storage: storage,
 	}
 
 	if err := cm.ReleaseUnreferenced(ctx); err != nil {
@@ -71,7 +76,7 @@ func (c *cacheManager) Query(deps []CacheKeyWithSelector, input Index, dgst dige
 
 	// Resolve the cache keys for all dependencies so the underlying
 	// cache storage is only dealing with fresh cache keys.
-	c.resolveDepKeys(deps)
+	deps = c.resolveDepKeys(deps)
 
 	// Query the underlying storage.
 	return c.query(deps, input, dgst, output)
@@ -269,8 +274,8 @@ func (c *cacheManager) getKeyFromDeps(k *CacheKey) (ck *CacheKey) {
 	}
 
 	// Resolve the cache keys for the dependencies.
-	for _, deps := range ck.deps {
-		c.resolveDepKeys(deps)
+	for i, deps := range ck.deps {
+		ck.deps[i] = c.resolveDepKeys(deps)
 	}
 
 	// Cache keys for dependencies have been fully resolved so we can
@@ -322,10 +327,26 @@ func (c *cacheManager) getKeyFromDeps(k *CacheKey) (ck *CacheKey) {
 // resolveDepKeys resolves the cache keys in the dependencies
 // to ensure the id is set to one that makes sense for the cache
 // manager it is attached to.
-func (c *cacheManager) resolveDepKeys(deps []CacheKeyWithSelector) {
+func (c *cacheManager) resolveDepKeys(deps []CacheKeyWithSelector) []CacheKeyWithSelector {
+	var cloned []CacheKeyWithSelector
 	for i, d := range deps {
-		deps[i].CacheKey.CacheKey = c.getKey(d.CacheKey.CacheKey)
+		// Get the resolved key. Only write to the destination if the
+		// key changed.
+		if resolvedKey := c.getKey(d.CacheKey.CacheKey); resolvedKey != d.CacheKey.CacheKey {
+			// Copy on write. When a write occurs, copy over the deps and
+			// make modifications to the cloned slice.
+			if cloned == nil {
+				cloned = slices.Clone(deps)
+			}
+			cloned[i].CacheKey.CacheKey = resolvedKey
+		}
 	}
+
+	// Return the original if we never modified the slice.
+	if cloned == nil {
+		return deps
+	}
+	return cloned
 }
 
 func rootKey(dgst digest.Digest, output Index) digest.Digest {
