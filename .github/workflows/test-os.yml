@@ -125,7 +125,11 @@ jobs:
             testSliceOffset="slice=$testSlice/"
           fi
           if [ -n "${{ matrix.worker }}" ]; then
-            testFlags="${testFlags} --run=TestIntegration/$testSliceOffset.*/worker=${{ matrix.worker }}"
+            if [ "$TESTPKG" = "./cmd/buildctl" ]; then
+              testFlags="${testFlags} --run=^TestCLIIntegration$/.*/^worker=${{ matrix.worker }}$"
+            else
+              testFlags="${testFlags} --run=TestIntegration/$testSliceOffset.*/worker=${{ matrix.worker }}"
+            fi
           fi
           echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
         shell: bash
