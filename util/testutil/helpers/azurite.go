@@ -56,8 +56,8 @@ func NewAzuriteServer(t *testing.T, sb integration.Sandbox, opts AzuriteOpts) (a
 	}
 	address = fmt.Sprintf("http://%s/%s", addr, opts.AccountName)
 
-	// start server
-	cmd := exec.CommandContext(t.Context(), azuriteBin, "--disableProductStyleUrl", "--blobHost", host, "--blobPort", port, "--location", t.TempDir())
+	// The SDK sends a newer service version than Azurite recognizes.
+	cmd := exec.CommandContext(t.Context(), azuriteBin, "--skipApiVersionCheck", "--disableProductStyleUrl", "--blobHost", host, "--blobPort", port, "--location", t.TempDir())
 	cmd.Env = append(os.Environ(), []string{
 		"AZURITE_ACCOUNTS=" + opts.AccountName + ":" + opts.AccountKey,
 	}...)
