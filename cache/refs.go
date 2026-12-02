@@ -1774,21 +1774,26 @@ func (m *readOnlyMounter) Mount() ([]mount.Mount, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// The mountable can hand the same slice to every caller: Docker's graphdriver
+	// snapshotter returns one refcounted mount list for a snapshot. Build the
+	// read-only mounts in a new slice so concurrent mounts of the same reference
+	// do not write options into each other's mounts.
+	readonlyMounts := make([]mount.Mount, len(mounts))
 	for i, m := range mounts {
+		readonlyMounts[i] = m
 		if overlay.IsOverlayMountType(m) {
-			mounts[i].Options = readonlyOverlay(m.Options)
+			readonlyMounts[i].Options = readonlyOverlay(m.Options)
 			continue
 		}
-		opts := make([]string, 0, len(m.Options))
+		opts := make([]string, 0, len(m.Options)+1)
 		for _, opt := range m.Options {
 			if opt != "rw" {
 				opts = append(opts, opt)
 			}
 		}
-		opts = append(opts, "ro")
-		mounts[i].Options = opts
+		readonlyMounts[i].Options = append(opts, "ro")
 	}
-	return mounts, release, nil
+	return readonlyMounts, release, nil
 }
 
 func readonlyOverlay(opt []string) []string {
