@@ -1006,6 +1006,9 @@ func (e *edge) execOp(ctx context.Context) (any, error) {
 	var exporters []CacheExporter
 
 	for _, cacheKey := range cacheKeys {
+		if e.op.IgnoreCache() {
+			cacheKey.ignoreCache = true
+		}
 		ck, err := e.op.Cache().Save(cacheKey, res, time.Now())
 		if err != nil {
 			return nil, err

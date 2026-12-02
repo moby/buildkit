@@ -862,6 +862,89 @@ COPY --from=s1 unique2 /
 	require.NotEqual(t, string(unique2Dir1), string(unique2Dir3))
 }
 
+// moby/buildkit#7441
+func testNoCacheFilterContextRevert(t *testing.T, sb integration.Sandbox) {
+	f := getFrontend(t, sb)
+
+	dockerfile := integration.UnixOrWindows([]byte(`
+FROM busybox AS devel
+WORKDIR /app
+RUN cat /dev/urandom | head -c 16 | sha256sum | cut -d' ' -f1 > ./stamp
+COPY source .
+RUN cat ./stamp ./source > ./target
+
+FROM scratch
+COPY --from=devel /app/target /target
+`), []byte(`
+FROM nanoserver:latest AS devel
+USER ContainerAdministrator
+WORKDIR /app
+RUN echo %RANDOM%%RANDOM%%RANDOM%> stamp
+COPY source .
+RUN type stamp source > target
+
+FROM nanoserver:latest
+COPY --from=devel /app/target /target
+`))
+
+	dir := integration.Tmpdir(
+		t,
+		fstest.CreateFile("Dockerfile", dockerfile, 0600),
+		fstest.CreateFile("source", []byte("1\n"), 0600),
+	)
+
+	c, err := client.New(sb.Context(), sb.Address())
+	require.NoError(t, err)
+	defer c.Close()
+
+	buildAndRead := func(noCache string, source string) (string, string) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir.Name, "source"), []byte(source), 0600))
+		destDir := t.TempDir()
+		attrs := map[string]string{}
+		if noCache != "" {
+			attrs["no-cache"] = noCache
+		}
+		_, err := f.Solve(sb.Context(), c, client.SolveOpt{
+			FrontendAttrs: attrs,
+			Exports: []client.ExportEntry{
+				{
+					Type:      client.ExporterLocal,
+					OutputDir: destDir,
+				},
+			},
+			LocalMounts: map[string]fsutil.FS{
+				dockerui.DefaultLocalNameDockerfile: dir,
+				dockerui.DefaultLocalNameContext:    dir,
+			},
+		}, nil)
+		require.NoError(t, err)
+		dt, err := os.ReadFile(filepath.Join(destDir, "target"))
+		require.NoError(t, err)
+		lines := strings.Split(strings.TrimSpace(string(dt)), "\n")
+		require.Len(t, lines, 2)
+		return strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1])
+	}
+
+	stampA, src1 := buildAndRead("", "1\n")
+	require.Equal(t, "1", src1)
+
+	stamp2, src2 := buildAndRead("", "2\n")
+	require.Equal(t, stampA, stamp2)
+	require.Equal(t, "2", src2)
+
+	stampB, src2b := buildAndRead("devel", "2\n")
+	require.NotEqual(t, stampA, stampB)
+	require.Equal(t, "2", src2b)
+
+	stamp3, src3 := buildAndRead("", "3\n")
+	require.Equal(t, stampB, stamp3)
+	require.Equal(t, "3", src3)
+
+	stampReverted, srcReverted := buildAndRead("", "1\n")
+	require.Equal(t, stampB, stampReverted)
+	require.Equal(t, "1", srcReverted)
+}
+
 // moby/buildkit#5305
 func testCacheMountModeNoCache(t *testing.T, sb integration.Sandbox) {
 	integration.SkipOnPlatform(t, "windows")

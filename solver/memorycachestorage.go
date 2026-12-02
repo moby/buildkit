@@ -104,6 +104,40 @@ func (s *inMemoryStore) Load(id string, resultID string) (CacheResult, error) {
 func (s *inMemoryStore) AddResult(id string, res CacheResult) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.addResultLocked(id, res)
+	return nil
+}
+
+// ReplaceResult atomically clears any existing results and outgoing links for
+// id, updating reverse indexes and backlinks, before storing res.
+func (s *inMemoryStore) ReplaceResult(id string, res CacheResult) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if k, ok := s.byID[id]; ok {
+		for oldResID := range k.results {
+			if m, ok := s.byResult[oldResID]; ok {
+				delete(m, id)
+				if len(m) == 0 {
+					delete(s.byResult, oldResID)
+				}
+			}
+		}
+		k.results = map[string]CacheResult{}
+
+		for _, targets := range k.links {
+			for targetID := range targets {
+				if t, ok := s.byID[targetID]; ok {
+					delete(t.backlinks, id)
+				}
+			}
+		}
+		k.links = map[CacheInfoLink]map[string]struct{}{}
+	}
+	s.addResultLocked(id, res)
+	return nil
+}
+
+func (s *inMemoryStore) addResultLocked(id string, res CacheResult) {
 	k, ok := s.byID[id]
 	if !ok {
 		k = newInMemoryKey(id)
@@ -116,7 +150,6 @@ func (s *inMemoryStore) AddResult(id string, res CacheResult) error {
 		s.byResult[res.ID] = m
 	}
 	m[id] = struct{}{}
-	return nil
 }
 
 func (s *inMemoryStore) WalkIDsByResult(resultID string, fn func(string) error) error {

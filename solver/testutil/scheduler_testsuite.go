@@ -65,6 +65,7 @@ var schedulerTestSuite = []func(t *testing.T, opts SolverTestOptions){
 	testUnknownBuildID,
 	testStaleEdgeMerge,
 	testCacheMissStaleCompleteSharedDep,
+	testIgnoreCacheContextRevert,
 }
 
 func RunSolverTests(t *testing.T, opts SolverTestOptions) {
@@ -4046,4 +4047,89 @@ func testCacheMissStaleCompleteSharedDep(t *testing.T, opt SolverTestOptions) {
 		execs, _ := run(t, scenario{holdBaseAlive: true, sameStepVertex: true, ignoreBase: true})
 		require.NotEqual(t, int64(0), execs, "A2 step must re-run: base is --no-cache, so its result key must not seed reuse")
 	})
+}
+
+// testIgnoreCacheContextRevert reproduces moby/buildkit#7441:
+// 1. Build with source=1 (caches run1=10, copy(10,1)=11, run2=11)
+// 2. Build with source=2 (reuses run1=10, misses copy/run2 -> 12)
+// 3. Build with IgnoreCache (run1 produces 20 -> 22)
+// 4. Normal build with source=3 (reuses run1=20 -> 23)
+// 5. Normal build reverting source=1 -> must use run1=20 (-> 21), NOT pre-invalidation 11.
+func testIgnoreCacheContextRevert(t *testing.T, opts SolverTestOptions) {
+	t.Parallel()
+	ctx := t.Context()
+
+	intDigest := func(_ context.Context, res solver.Result, _ session.Group) (digest.Digest, error) {
+		r, ok := res.Sys().(*dummyResult)
+		if !ok {
+			return "", errors.Errorf("invalid result type: %T", res.Sys())
+		}
+		return digest.FromBytes(fmt.Appendf(nil, "src:%d", r.intValue)), nil
+	}
+
+	for _, tc := range []struct {
+		name            string
+		ignoreStageOnly bool
+	}{
+		{name: "StageIgnoreCache", ignoreStageOnly: false},
+		{name: "UpstreamIgnoreCache", ignoreStageOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			l := solver.NewSolver(solver.SolverOpt{
+				ResolveOpFunc: testOpResolver,
+				DefaultCache:  opts.NewCacheManager(t),
+			})
+			defer l.Close()
+
+			runBuild := func(jobID string, stampVal, srcVal int, ignore bool) int {
+				j, err := l.NewJob(jobID)
+				require.NoError(t, err)
+				defer j.Discard()
+
+				ignoreDownstream := ignore && !tc.ignoreStageOnly
+				run1 := vtxConst(stampVal, vtxOpt{
+					name:         "run1",
+					cacheKeySeed: "run1",
+					ignoreCache:  ignore,
+				})
+				src := vtxConst(srcVal, vtxOpt{
+					name:         "src",
+					cacheKeySeed: fmt.Sprintf("src-%d", srcVal),
+				})
+				copyOp := vtxSum(0, vtxOpt{
+					name:         "copy",
+					cacheKeySeed: "copy",
+					ignoreCache:  ignoreDownstream,
+					inputs: []solver.Edge{
+						{Vertex: run1},
+						{Vertex: src},
+					},
+					slowCacheCompute: map[int]solver.ResultBasedCacheFunc{
+						1: intDigest,
+					},
+				})
+				run2 := vtxSum(0, vtxOpt{
+					name:         "run2",
+					cacheKeySeed: "run2",
+					ignoreCache:  ignoreDownstream,
+					inputs: []solver.Edge{
+						{Vertex: copyOp},
+					},
+				})
+
+				res, err := j.Build(ctx, solver.Edge{Vertex: run2})
+				require.NoError(t, err)
+				defer res.Release(ctx)
+				return unwrapInt(res)
+			}
+
+			require.Equal(t, 11, runBuild("j0", 10, 1, false))
+			require.Equal(t, 12, runBuild("j1", 10, 2, false))
+			require.Equal(t, 22, runBuild("j2", 20, 2, true))
+			require.Equal(t, 23, runBuild("j3", 999, 3, false))
+			require.Equal(t, 21, runBuild("j4", 999, 1, false))
+		})
+	}
 }

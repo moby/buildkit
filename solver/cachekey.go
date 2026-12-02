@@ -44,7 +44,8 @@ type CacheKey struct {
 	output Index
 	ids    map[*cacheManager]string
 
-	indexIDs []string
+	indexIDs    []string
+	ignoreCache bool
 }
 
 func (ck *CacheKey) TraceFields() map[string]any {

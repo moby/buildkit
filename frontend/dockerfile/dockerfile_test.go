@@ -68,6 +68,7 @@ var allTests = integration.TestFuncs(
 	testReproducibleIDs,
 	testImportExportReproducibleIDs,
 	testNoCache,
+	testNoCacheFilterContextRevert,
 	testCacheMountModeNoCache,
 	testWildcardRenameCache,
 

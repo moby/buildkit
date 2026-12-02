@@ -146,32 +146,109 @@ func (s *Store) Load(id string, resultID string) (solver.CacheResult, error) {
 
 func (s *Store) AddResult(id string, res solver.CacheResult) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
-		_, err := tx.Bucket([]byte(linksBucket)).CreateBucketIfNotExists([]byte(id))
-		if err != nil {
-			return err
-		}
-
-		b, err := tx.Bucket([]byte(resultBucket)).CreateBucketIfNotExists([]byte(id))
-		if err != nil {
-			return err
-		}
-		dt, err := json.Marshal(res)
-		if err != nil {
-			return err
-		}
-		if err := b.Put([]byte(res.ID), dt); err != nil {
-			return err
-		}
-		b, err = tx.Bucket([]byte(byResultBucket)).CreateBucketIfNotExists([]byte(res.ID))
-		if err != nil {
-			return err
-		}
-		if err := b.Put([]byte(id), []byte{}); err != nil {
-			return err
-		}
-
-		return nil
+		return addResultTx(tx, id, res)
 	})
+}
+
+// ReplaceResult atomically clears any existing results and outgoing links for
+// id, updating reverse indexes and backlinks, before storing res.
+func (s *Store) ReplaceResult(id string, res solver.CacheResult) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		if err := clearKeyTx(tx, id); err != nil {
+			return err
+		}
+		return addResultTx(tx, id, res)
+	})
+}
+
+func addResultTx(tx *bolt.Tx, id string, res solver.CacheResult) error {
+	_, err := tx.Bucket([]byte(linksBucket)).CreateBucketIfNotExists([]byte(id))
+	if err != nil {
+		return err
+	}
+
+	b, err := tx.Bucket([]byte(resultBucket)).CreateBucketIfNotExists([]byte(id))
+	if err != nil {
+		return err
+	}
+	dt, err := json.Marshal(res)
+	if err != nil {
+		return err
+	}
+	if err := b.Put([]byte(res.ID), dt); err != nil {
+		return err
+	}
+	b, err = tx.Bucket([]byte(byResultBucket)).CreateBucketIfNotExists([]byte(res.ID))
+	if err != nil {
+		return err
+	}
+	if err := b.Put([]byte(id), []byte{}); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func clearKeyTx(tx *bolt.Tx, id string) error {
+	idBytes := []byte(id)
+
+	if results := tx.Bucket([]byte(resultBucket)).Bucket(idBytes); results != nil {
+		var oldResIDs [][]byte
+		if err := results.ForEach(func(k, v []byte) error {
+			oldResIDs = append(oldResIDs, bytes.Clone(k))
+			return nil
+		}); err != nil {
+			return err
+		}
+		byResult := tx.Bucket([]byte(byResultBucket))
+		for _, oldResID := range oldResIDs {
+			if ids := byResult.Bucket(oldResID); ids != nil {
+				if err := ids.Delete(idBytes); err != nil {
+					return err
+				}
+				if isEmptyBucket(ids) {
+					if err := byResult.DeleteBucket(oldResID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if err := tx.Bucket([]byte(resultBucket)).DeleteBucket(idBytes); err != nil {
+			return err
+		}
+	}
+
+	if links := tx.Bucket([]byte(linksBucket)).Bucket(idBytes); links != nil {
+		var targetIDs [][]byte
+		if err := links.ForEach(func(k, v []byte) error {
+			parts := bytes.Split(k, []byte("@"))
+			if len(parts) != 2 {
+				return errors.Errorf("invalid key %s", k)
+			}
+			targetIDs = append(targetIDs, bytes.Clone(parts[1]))
+			return nil
+		}); err != nil {
+			return err
+		}
+		backlinks := tx.Bucket([]byte(backlinksBucket))
+		for _, targetID := range targetIDs {
+			if bl := backlinks.Bucket(targetID); bl != nil {
+				if err := bl.Delete(idBytes); err != nil {
+					return err
+				}
+				if isEmptyBucket(bl) {
+					if err := backlinks.DeleteBucket(targetID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if err := tx.Bucket([]byte(linksBucket)).DeleteBucket(idBytes); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (s *Store) WalkIDsByResult(resultID string, fn func(string) error) error {

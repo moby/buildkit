@@ -11,6 +11,7 @@ import (
 	"github.com/moby/buildkit/util/bklog"
 	"github.com/moby/buildkit/util/cachedigest"
 	digest "github.com/opencontainers/go-digest"
+	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 )
 
@@ -327,7 +328,19 @@ func (c *cacheManager) Save(k *CacheKey, r Result, createdAt time.Time) (rck *Ex
 	if err != nil {
 		return nil, err
 	}
-	if err := c.backend.AddResult(c.getID(k), res); err != nil {
+	id := c.getID(k)
+	if k.ignoreCache {
+		rr, ok := c.backend.(interface {
+			ReplaceResult(string, CacheResult) error
+		})
+		if !ok {
+			return nil, errors.Errorf("cache backend %T does not support ReplaceResult for ignore-cache key", c.backend)
+		}
+		err = rr.ReplaceResult(id, res)
+	} else {
+		err = c.backend.AddResult(id, res)
+	}
+	if err != nil {
 		return nil, err
 	}
 
