@@ -10,6 +10,9 @@ import (
 	"github.com/pkg/errors"
 )
 
+// ErrTerminationRequested is the cause of Context's cancellation on the first termination signal.
+var ErrTerminationRequested = errors.New("got SIGTERM/SIGINT, forcing shutdown")
+
 // Context returns a static context that reacts to termination signals of the
 // running process. Useful in CLI tools.
 func Context() context.Context {
@@ -50,11 +53,10 @@ func initContexts() {
 		// will clean it up.
 		go func() {
 			<-signals
-			err := errors.New("got SIGTERM/SIGINT, forcing shutdown")
-			cancel(err)
+			cancel(errors.WithStack(ErrTerminationRequested))
 
 			<-signals
-			err = errors.New("got 2 SIGTERM/SIGINTs, skipping shutdown")
+			err := errors.New("got 2 SIGTERM/SIGINTs, skipping shutdown")
 			shutdownCancel(err)
 
 			<-signals

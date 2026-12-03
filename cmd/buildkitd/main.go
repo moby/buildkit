@@ -462,6 +462,9 @@ func main() {
 			cancel(err)
 		case <-ctx.Done():
 			err = context.Cause(ctx)
+			if stderrors.Is(err, appcontext.ErrTerminationRequested) {
+				err = nil
+			}
 		}
 
 		bklog.G(ctx).Infof("stopping server")
@@ -475,7 +478,8 @@ func main() {
 	}
 
 	app.After = func(_ context.Context, _ *cli.Command) (err error) {
-		ctx, cancel := context.WithTimeoutCause(appcontext.Shutdown(), telemetryShutdownTimeout, errors.WithStack(context.DeadlineExceeded))
+		shutdown := appcontext.Shutdown()
+		ctx, cancel := context.WithTimeoutCause(shutdown, telemetryShutdownTimeout, errors.WithStack(context.DeadlineExceeded))
 		defer cancel()
 
 		var errs []error
@@ -486,6 +490,10 @@ func main() {
 			if context.Cause(ctx) != nil {
 				break
 			}
+		}
+		// A second signal still makes the shutdown unsuccessful if no hook reported an error.
+		if len(errs) == 0 {
+			return context.Cause(shutdown)
 		}
 		return stderrors.Join(errs...)
 	}
