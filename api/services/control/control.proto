@@ -22,6 +22,14 @@ service Control {
 
 	rpc ListenBuildHistory(BuildHistoryRequest) returns (stream BuildHistoryEvent);
 	rpc UpdateBuildHistory(UpdateBuildHistoryRequest) returns (UpdateBuildHistoryResponse);
+
+	// Host-backed cache mounts keep the contents of a cache mount ID in a
+	// directory on the daemon host instead of the snapshotter. Clients manage
+	// them by ID only; where the directories are stays a daemon detail.
+	rpc ListCacheMounts(ListCacheMountsRequest) returns (ListCacheMountsResponse);
+	rpc CreateCacheMount(CreateCacheMountRequest) returns (CreateCacheMountResponse);
+	rpc RemoveCacheMount(RemoveCacheMountRequest) returns (RemoveCacheMountResponse);
+	rpc ResetCacheMount(ResetCacheMountRequest) returns (ResetCacheMountResponse);
 }
 
 message PruneRequest {
@@ -232,6 +240,45 @@ message UpdateBuildHistoryRequest {
 }
 
 message UpdateBuildHistoryResponse {}
+
+message CacheMount {
+	string ID = 1;
+	// instances is the number of copies of the cache. A build that can't use
+	// the existing copy gets another one: sharing=private builds while another
+	// build holds it, sharing=shared builds while a sharing=locked or
+	// sharing=private build holds it, and mounts that start from a different
+	// base, such as a different Dockerfile uid, gid or mode.
+	int32 instances = 2;
+	// size is the disk usage in bytes, or -1 when it was not requested.
+	int64 size = 3;
+}
+
+message ListCacheMountsRequest {
+	// size also computes disk usage, which reads every file of every cache.
+	bool size = 1;
+}
+
+message ListCacheMountsResponse {
+	repeated CacheMount cacheMounts = 1;
+}
+
+message CreateCacheMountRequest {
+	string ID = 1;
+}
+
+message CreateCacheMountResponse {}
+
+message RemoveCacheMountRequest {
+	string ID = 1;
+}
+
+message RemoveCacheMountResponse {}
+
+message ResetCacheMountRequest {
+	string ID = 1;
+}
+
+message ResetCacheMountResponse {}
 
 message Descriptor {
 	string media_type = 1;
