@@ -2603,6 +2603,15 @@ func TestGetRemotes(t *testing.T) {
 					require.Equal(t, mainRemote.Descriptors[i].Digest, gotMain.Descriptors[i].Digest)
 				}
 
+				// The first variant keeps the parent blobs of the main remote
+				if len(gotVariants) > 0 {
+					top := len(gotMain.Descriptors) - 1
+					require.Len(t, gotVariants[0].Descriptors, len(gotMain.Descriptors))
+					for i, desc := range gotMain.Descriptors[:top] {
+						require.Equal(t, desc.Digest, gotVariants[0].Descriptors[i].Digest)
+					}
+				}
+
 				// Check all variants are covered
 				checkVariantsCoverage(egctx, t, variants, len(remotes[0].Descriptors)-1, gotVariants, &compressionType)
 				return nil
@@ -2718,6 +2727,114 @@ func TestGetRemotesAllManyLayers(t *testing.T) {
 		}
 	}
 	require.NoError(t, ref.Release(context.WithoutCancel(ctx)))
+}
+
+func TestGetAvailableBlobsUnevenVariants(t *testing.T) {
+	t.Parallel()
+
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+	snapshotter, err := native.NewSnapshotter(filepath.Join(t.TempDir(), "snapshots"))
+	require.NoError(t, err)
+	co, cleanup, err := newCacheManager(ctx, t, cmOpt{
+		snapshotter:     snapshotter,
+		snapshotterName: "native",
+	})
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+
+	ctx, done, err := leaseutil.WithLease(ctx, co.lm, leaseutil.MakeTemporary)
+	require.NoError(t, err)
+	defer done(context.WithoutCancel(ctx))
+
+	for _, tc := range []struct {
+		name     string
+		variants []int // number of blobs (original + variants) per layer, bottom first
+	}{
+		{name: "increasing", variants: []int{1, 2, 3}},
+		{name: "decreasing", variants: []int{3, 2, 1}},
+		{name: "mixed", variants: []int{2, 1, 3, 1, 2}},
+		// The bottom three layers produce a single parent remote whose
+		// Descriptors slice has spare capacity, which is then extended once
+		// for each of the three variants of the top layer.
+		{name: "reused parent", variants: []int{1, 1, 1, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layers := make([][]ocispecs.Descriptor, len(tc.variants))
+			chain := make([]ocispecs.Descriptor, len(tc.variants))
+			for i, n := range tc.variants {
+				layers[i] = writeBlobVariants(ctx, t, co.cs, fmt.Sprintf("%s-%d", tc.name, i), n)
+				chain[i] = layers[i][0]
+			}
+
+			if tc.name == "reused parent" {
+				parents, err := getAvailableBlobs(ctx, co.cs, &solver.Remote{Descriptors: chain[:3], Provider: co.cs})
+				require.NoError(t, err)
+				require.Len(t, parents, 1)
+				require.Greater(t, cap(parents[0].Descriptors), len(parents[0].Descriptors))
+			}
+
+			remotes, err := getAvailableBlobs(ctx, co.cs, &solver.Remote{Descriptors: chain, Provider: co.cs})
+			require.NoError(t, err)
+
+			// The number of remotes is bounded by the largest number of variants
+			// of a single layer, and the first remote is the original chain.
+			require.Len(t, remotes, slices.Max(tc.variants))
+			require.Equal(t, chain, remotes[0].Descriptors)
+
+			seen := make([]map[digest.Digest]struct{}, len(layers))
+			for i := range seen {
+				seen[i] = map[digest.Digest]struct{}{}
+			}
+			for _, r := range remotes {
+				require.Len(t, r.Descriptors, len(layers))
+				for i, desc := range r.Descriptors {
+					require.Contains(t, layers[i], desc, "layer %d", i)
+					seen[i][desc.Digest] = struct{}{}
+
+					ra, err := r.Provider.ReaderAt(ctx, desc)
+					require.NoError(t, err)
+					dgstr := digest.Canonical.Digester()
+					_, err = io.Copy(dgstr.Hash(), io.NewSectionReader(ra, 0, desc.Size))
+					require.NoError(t, err)
+					require.NoError(t, ra.Close())
+					require.Equal(t, desc.Digest, dgstr.Digest())
+				}
+			}
+			for i, variants := range layers {
+				for _, desc := range variants {
+					require.Contains(t, seen[i], desc.Digest, "layer %d", i)
+				}
+			}
+		})
+	}
+}
+
+// writeBlobVariants writes n blobs to cs and links them as compression
+// variants of the first one. The first descriptor is the original blob.
+func writeBlobVariants(ctx context.Context, t *testing.T, cs content.Store, name string, n int) []ocispecs.Descriptor {
+	mediaTypes := []string{ocispecs.MediaTypeImageLayerGzip, ocispecs.MediaTypeImageLayerZstd, ocispecs.MediaTypeImageLayer}
+	descs := make([]ocispecs.Descriptor, n)
+	for i := range descs {
+		dt := []byte(fmt.Sprintf("%s-%d", name, i))
+		descs[i] = ocispecs.Descriptor{
+			MediaType: mediaTypes[i],
+			Digest:    digest.FromBytes(dt),
+			Size:      int64(len(dt)),
+		}
+	}
+	for i, desc := range descs {
+		lbls := map[string]string{blobMediaTypeLabel: desc.MediaType}
+		if i == 0 {
+			for _, v := range descs[1:] {
+				lbls[blobVariantGCLabel+v.Digest.String()] = v.Digest.String()
+			}
+		} else {
+			lbls[blobVariantGCLabel+descs[0].Digest.String()] = descs[0].Digest.String()
+		}
+		dt := []byte(fmt.Sprintf("%s-%d", name, i))
+		require.NoError(t, content.WriteBlob(ctx, cs, desc.Digest.String(), bytes.NewReader(dt), desc, content.WithLabels(lbls)))
+	}
+	return descs
 }
 
 // Make sure that media type and urls are persisted for non-distributable blobs.
