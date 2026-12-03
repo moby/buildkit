@@ -334,6 +334,7 @@ func ociWorkerInitializer(c *cli.Command, common workerInitializerOpt) ([]worker
 		return nil, err
 	}
 	opt.GCPolicy = getGCPolicy(cfg.GCConfig, common.config.Root)
+	opt.HostCacheMounts = common.hostCacheMounts
 	opt.BuildkitVersion = getBuildkitVersion()
 	opt.RegistryHosts = hosts
 

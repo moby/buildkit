@@ -44,6 +44,7 @@ import (
 	"github.com/moby/buildkit/solver"
 	"github.com/moby/buildkit/solver/bboltcachestorage"
 	"github.com/moby/buildkit/solver/llbsolver/cdidevices"
+	"github.com/moby/buildkit/solver/llbsolver/mounts"
 	"github.com/moby/buildkit/util/apicaps"
 	"github.com/moby/buildkit/util/appcontext"
 	"github.com/moby/buildkit/util/appdefaults"
@@ -102,10 +103,11 @@ var propagators = propagation.NewCompositeTextMapPropagator(propagation.TraceCon
 const telemetryShutdownTimeout = 5 * time.Second
 
 type workerInitializerOpt struct {
-	compaction     []compaction.Config
-	config         *config.Config
-	sessionManager *session.Manager
-	traceSocket    string
+	compaction      []compaction.Config
+	config          *config.Config
+	sessionManager  *session.Manager
+	traceSocket     string
+	hostCacheMounts *mounts.HostCacheMounts
 }
 
 type workerInitializer struct {
@@ -892,11 +894,16 @@ func newController(ctx context.Context, c *cli.Command, cfg *config.Config, mp m
 		}
 	}
 
+	// Every worker and the API share one directory, so IDs created through the
+	// API are host-backed for all of them.
+	hostCacheMounts := mounts.NewHostCacheMounts(filepath.Join(cfg.Root, "cache-mounts"))
+
 	wc, err := newWorkerController(c, workerInitializerOpt{
-		compaction:     policies,
-		config:         cfg,
-		sessionManager: sessionManager,
-		traceSocket:    traceSocket,
+		compaction:      policies,
+		config:          cfg,
+		sessionManager:  sessionManager,
+		traceSocket:     traceSocket,
+		hostCacheMounts: hostCacheMounts,
 	})
 	if err != nil {
 		return nil, err
@@ -984,6 +991,7 @@ func newController(ctx context.Context, c *cli.Command, cfg *config.Config, mp m
 		GarbageCollect:            w.GarbageCollect,
 		GracefulStop:              ctx.Done(),
 		ProvenanceEnv:             provenanceEnv,
+		HostCacheMounts:           hostCacheMounts,
 	})
 }
 
