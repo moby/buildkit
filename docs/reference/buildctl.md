@@ -17,6 +17,7 @@ COMMANDS:
    du               disk usage
    prune            clean up build cache
    prune-histories  clean up build histories
+   cache-mount      manage cache mounts kept on the daemon host
    build, b         build
    debug            debug utilities
    help, h          Shows a list of commands or help for one command

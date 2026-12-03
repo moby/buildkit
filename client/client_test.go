@@ -362,6 +362,18 @@ func testIntegration(t *testing.T, funcs ...func(t *testing.T, sb integration.Sa
 	integration.SkipOnPlatform(t, "windows")
 
 	integration.Run(t, integration.TestFuncs(
+		// client_hostcache_test.go
+		testHostCacheMountSurvivesPrune,
+		testHostCacheMountNoCache,
+		testHostCacheMountBases,
+		testHostCacheMountSeparatesInputs,
+		testHostCacheMountRejectsSeededBase,
+		testHostCacheMountTwiceInOneExec,
+		testHostCacheMountGatewayContainer,
+		testHostCacheMountAPI,
+	), mirrors)
+
+	integration.Run(t, integration.TestFuncs(
 		// client_exec_test.go
 		testSecurityMode,
 		testSecurityModeSysfs,
