@@ -53,6 +53,8 @@ func (sr *immutableRef) GetRemotes(ctx context.Context, createIfNeeded bool, ref
 		return []*solver.Remote{remote}, nil // early return if compression variants aren't required
 	}
 
+	// Search all available remotes that has the topmost blob with the specified
+	// compression with all combination of compressions
 	res := []*solver.Remote{remote}
 	topmost, parentChain := remote.Descriptors[len(remote.Descriptors)-1], remote.Descriptors[:len(remote.Descriptors)-1]
 	vDesc, err := getBlobWithCompression(ctx, sr.cm.ContentStore, topmost, refCfg.Compression.Type)
@@ -67,7 +69,14 @@ func (sr *immutableRef) GetRemotes(ctx context.Context, createIfNeeded bool, ref
 			Provider:    sr.cm.ContentStore,
 		})
 	} else {
-		parents := getAvailableBlobs(ctx, sr.cm.ContentStore, parentChain)
+		// get parents with all combination of all available compressions.
+		parents, err := getAvailableBlobs(ctx, sr.cm.ContentStore, &solver.Remote{
+			Descriptors: parentChain,
+			Provider:    remote.Provider,
+		})
+		if err != nil {
+			return nil, err
+		}
 		variants = appendRemote(parents, vDesc, sr.cm.ContentStore)
 	}
 
@@ -84,57 +93,68 @@ func appendRemote(parents []*solver.Remote, desc ocispecs.Descriptor, p content.
 		provider := contentutil.NewMultiProvider(pRemote.Provider)
 		provider.Add(desc.Digest, p)
 		res = append(res, &solver.Remote{
-			Descriptors: append(slices.Clone(pRemote.Descriptors), desc),
+			Descriptors: append(slices.Clip(pRemote.Descriptors), desc),
 			Provider:    provider,
 		})
 	}
 	return
 }
 
-func getAvailableBlobs(ctx context.Context, cs content.Store, descs []ocispecs.Descriptor) []*solver.Remote {
-	if len(descs) == 0 {
-		return nil
+func getAvailableBlobs(ctx context.Context, cs content.Store, chain *solver.Remote) ([]*solver.Remote, error) {
+	if len(chain.Descriptors) == 0 {
+		return nil, nil
 	}
-	variants := make([][]ocispecs.Descriptor, len(descs))
-	width := 1
-	for i, target := range descs {
-		variants[i] = getBlobVariants(ctx, cs, target)
-		width = max(width, len(variants[i]))
+	target, parentChain := chain.Descriptors[len(chain.Descriptors)-1], chain.Descriptors[:len(chain.Descriptors)-1]
+	parents, err := getAvailableBlobs(ctx, cs, &solver.Remote{
+		Descriptors: parentChain,
+		Provider:    chain.Provider,
+	})
+	if err != nil {
+		return nil, err
 	}
-	res := make([]*solver.Remote, 0, width)
-	for n := range width {
-		remote := &solver.Remote{
-			Descriptors: make([]ocispecs.Descriptor, len(variants)),
-			Provider:    cs,
-		}
-		for i, vs := range variants {
-			if n < len(vs) {
-				remote.Descriptors[i] = vs[n]
-			} else {
-				remote.Descriptors[i] = vs[0]
-			}
-		}
-		res = append(res, remote)
-	}
-	return res
-}
-
-func getBlobVariants(ctx context.Context, cs content.Store, target ocispecs.Descriptor) []ocispecs.Descriptor {
-	res := []ocispecs.Descriptor{target}
+	var descs []ocispecs.Descriptor
 	if err := walkBlob(ctx, cs, target, func(desc ocispecs.Descriptor) bool {
-		if !slices.ContainsFunc(res, func(d ocispecs.Descriptor) bool {
+		// Nothing prevents this function from being called multiple times for the same descriptor.
+		// So we need to make sure we don't add the same descriptor again.
+		// Looping over the list is preferable:
+		// 1. to avoid using a map, which don't preserve the order of descriptors,
+		// 2. descs will have a length the number of compression variants for a blob, which is usually very small
+		if !slices.ContainsFunc(descs, func(d ocispecs.Descriptor) bool {
 			return d.Digest == desc.Digest
 		}) {
-			res = append(res, desc)
+			descs = append(descs, desc)
 		}
 		return true
 	}); err != nil {
 		bklog.G(ctx).WithError(err).Warn("failed to walk variant blob") // is not a critical error at this moment.
 	}
-	slices.SortFunc(res[1:], func(a, b ocispecs.Descriptor) int {
-		return strings.Compare(a.Digest.String(), b.Digest.String())
-	})
-	return res
+	var res []*solver.Remote
+	for i := range max(len(descs), len(parents)) {
+		desc := target
+		if i < len(descs) {
+			desc = descs[i]
+		}
+		if len(parents) == 0 { // bottommost ref
+			res = append(res, &solver.Remote{
+				Descriptors: []ocispecs.Descriptor{desc},
+				Provider:    cs,
+			})
+			continue
+		}
+		parent := parents[0]
+		if i < len(parents) {
+			parent = parents[i]
+		}
+		res = append(res, appendRemote([]*solver.Remote{parent}, desc, cs)...)
+	}
+	if len(res) == 0 {
+		// no available compression blobs for this blob. return the original blob.
+		if len(parents) == 0 { // bottommost ref
+			return []*solver.Remote{chain}, nil
+		}
+		return appendRemote(parents, target, chain.Provider), nil
+	}
+	return res, nil
 }
 
 func (sr *immutableRef) getRemote(ctx context.Context, createIfNeeded bool, refCfg config.RefConfig, s session.Group) (*solver.Remote, error) {

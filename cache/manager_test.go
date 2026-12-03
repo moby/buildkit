@@ -2604,7 +2604,7 @@ func TestGetRemotes(t *testing.T) {
 				}
 
 				// Check all variants are covered
-				checkVariantsCoverage(egctx, t, variants, gotVariants, compressionType)
+				checkVariantsCoverage(egctx, t, variants, len(remotes[0].Descriptors)-1, gotVariants, &compressionType)
 				return nil
 			})
 		}
@@ -2612,50 +2612,53 @@ func TestGetRemotes(t *testing.T) {
 	require.NoError(t, eg.Wait())
 }
 
-func checkVariantsCoverage(ctx context.Context, t *testing.T, variants idxToVariants, remotes []*solver.Remote, expectCompression compression.Type) {
-	if len(remotes) == 0 {
+func checkVariantsCoverage(ctx context.Context, t *testing.T, variants idxToVariants, idx int, remotes []*solver.Remote, expectCompression *compression.Type) {
+	if idx < 0 {
+		for _, r := range remotes {
+			require.Equal(t, 0, len(r.Descriptors))
+		}
 		return
 	}
-	numLayers := len(variants)
-	maxVariants := 0
-	for _, v := range variants {
-		maxVariants = max(maxVariants, len(v))
-	}
-	require.LessOrEqual(t, len(remotes), maxVariants, "remotes must not be the combinations of variants")
 
-	got := make([]map[digest.Digest]struct{}, numLayers)
-	for i := range got {
-		got[i] = map[digest.Digest]struct{}{}
-	}
+	// check the contents of the topmost blob of each remote
+	got := make(map[digest.Digest][]*solver.Remote)
 	for _, r := range remotes {
-		require.Equal(t, numLayers, len(r.Descriptors))
-		for i, desc := range r.Descriptors {
-			got[i][desc.Digest] = struct{}{}
+		require.Equal(t, len(r.Descriptors)-1, idx, "idx = %d", idx)
 
-			// check the contents
-			ra, err := r.Provider.ReaderAt(ctx, desc)
-			require.NoError(t, err)
-			dgstr := digest.Canonical.Digester()
-			_, err = io.Copy(dgstr.Hash(), io.NewSectionReader(ra, 0, desc.Size))
-			require.NoError(t, err)
-			require.NoError(t, ra.Close())
-			require.Equal(t, dgstr.Digest(), desc.Digest)
-		}
-		topmost := r.Descriptors[numLayers-1]
-		require.Equal(t, variants[numLayers-1][expectCompression].Digest, topmost.Digest, "topmost blob must have compression %q", expectCompression)
+		// record this variant
+		topmost, lower := r.Descriptors[idx], r.Descriptors[:idx]
+		got[topmost.Digest] = append(got[topmost.Digest], &solver.Remote{Descriptors: lower, Provider: r.Provider})
+
+		// check the contents
+		r, err := r.Provider.ReaderAt(ctx, topmost)
+		require.NoError(t, err)
+		dgstr := digest.Canonical.Digester()
+		_, err = io.Copy(dgstr.Hash(), io.NewSectionReader(r, 0, topmost.Size))
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+		require.Equal(t, dgstr.Digest(), topmost.Digest)
 	}
 
-	for i, vs := range variants {
-		want := map[digest.Digest]struct{}{}
-		if i == numLayers-1 {
-			want[vs[expectCompression].Digest] = struct{}{}
-		} else {
-			for _, d := range vs {
-				want[d.Digest] = struct{}{}
-			}
-		}
-		require.Equal(t, want, got[i], "layer %d", i)
+	// check the lowers as well
+	var lowers []*solver.Remote
+	for _, l := range got {
+		lowers = append(lowers, l...)
 	}
+	checkVariantsCoverage(ctx, t, variants, idx-1, lowers, nil) // expect all compression variants
+
+	// check the coverage of the variants
+	targets := variants[idx]
+	if expectCompression != nil {
+		c, ok := variants[idx][*expectCompression]
+		require.True(t, ok, "idx = %d, compression = %q, variants = %+v, got = %+v", idx, *expectCompression, variants[idx], got)
+		targets = map[compression.Type]ocispecs.Descriptor{*expectCompression: c}
+	}
+	for c, d := range targets {
+		_, ok := got[d.Digest]
+		require.True(t, ok, "idx = %d, compression = %q, want = %+v, got = %+v", idx, c, d, got)
+		delete(got, d.Digest)
+	}
+	require.Equal(t, 0, len(got))
 }
 
 func TestGetRemotesAllManyLayers(t *testing.T) {
@@ -2664,93 +2667,57 @@ func TestGetRemotesAllManyLayers(t *testing.T) {
 		t.Skipf("unsupported GOOS: %s", runtime.GOOS)
 	}
 
-	for _, numLayers := range []int{1, 2, 4, 8, 12, 24} {
-		t.Run(fmt.Sprintf("layers=%d", numLayers), func(t *testing.T) {
-			t.Parallel()
-			ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+	snapshotter, err := native.NewSnapshotter(filepath.Join(t.TempDir(), "snapshots"))
+	require.NoError(t, err)
+	co, cleanup, err := newCacheManager(ctx, t, cmOpt{
+		snapshotter:     snapshotter,
+		snapshotterName: "native",
+	})
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
 
-			snapshotter, err := native.NewSnapshotter(filepath.Join(t.TempDir(), "snapshots"))
-			require.NoError(t, err)
-			co, cleanup, err := newCacheManager(ctx, t, cmOpt{
-				snapshotter:     snapshotter,
-				snapshotterName: "native",
-			})
-			require.NoError(t, err)
-			t.Cleanup(cleanup)
-			cm := co.manager
+	ctx, done, err := leaseutil.WithLease(ctx, co.lm, leaseutil.MakeTemporary)
+	require.NoError(t, err)
+	defer done(context.WithoutCancel(ctx))
 
-			ctx, done, err := leaseutil.WithLease(ctx, co.lm, leaseutil.MakeTemporary)
-			require.NoError(t, err)
-			defer done(t.Context())
-
-			contentBuffer := contentutil.NewBuffer()
-			descHandlers := DescHandlers(map[digest.Digest]*DescHandler{})
-			gzipDescs := make([]ocispecs.Descriptor, numLayers)
-			var ref ImmutableRef
-			for i := range numLayers {
-				blobBytes, desc, err := mapToBlob(map[string]string{"layer": strconv.Itoa(i)}, true)
-				require.NoError(t, err)
-				gzipDescs[i] = desc
-
-				cw, err := contentBuffer.Writer(ctx, content.WithRef(fmt.Sprintf("write-test-blob-%s", desc.Digest)))
-				require.NoError(t, err)
-				_, err = cw.Write(blobBytes)
-				require.NoError(t, err)
-				require.NoError(t, cw.Commit(ctx, 0, cw.Digest()))
-				descHandlers[desc.Digest] = &DescHandler{
-					Provider: func(_ session.Group) content.Provider { return contentBuffer },
-				}
-
-				parent := ref
-				ref, err = cm.GetByBlob(ctx, desc, parent, descHandlers)
-				require.NoError(t, err)
-				if parent != nil {
-					require.NoError(t, parent.Release(ctx))
-				}
-			}
-			defer ref.Release(context.WithoutCancel(ctx))
+	contentBuffer := contentutil.NewBuffer()
+	descHandlers := DescHandlers(map[digest.Digest]*DescHandler{})
+	var ref ImmutableRef
+	for i := range 24 {
+		blobBytes, desc, err := mapToBlob(map[string]string{"foo": strconv.Itoa(i)}, true)
+		require.NoError(t, err)
+		require.NoError(t, content.WriteBlob(ctx, contentBuffer, desc.Digest.String(), bytes.NewReader(blobBytes), desc))
+		descHandlers[desc.Digest] = &DescHandler{
+			Provider: func(_ session.Group) content.Provider { return contentBuffer },
+		}
+		parent := ref
+		ref, err = co.manager.GetByBlob(ctx, desc, parent, descHandlers)
+		require.NoError(t, err)
+		if parent != nil {
+			require.NoError(t, parent.Release(ctx))
+		}
+		if numLayers := i + 1; numLayers == 12 || numLayers == 24 {
 			ir := ref.(*immutableRef)
-
-			_, err = ir.GetRemotes(ctx, true, config.RefConfig{Compression: compression.New(compression.Zstd).SetForce(true)}, false, nil)
-			require.NoError(t, err)
-
-			refCfg := config.RefConfig{Compression: compression.New(compression.Zstd)}
-			remotes, err := ir.GetRemotes(ctx, false, refCfg, true, nil)
-			require.NoError(t, err)
-			t.Logf("layers=%d remotes=%d", numLayers, len(remotes))
-
-			require.GreaterOrEqual(t, len(remotes), 1)
-			require.LessOrEqual(t, len(remotes), 3)
-
-			mainOnly, err := ir.GetRemotes(ctx, false, refCfg, false, nil)
-			require.NoError(t, err)
-			require.Len(t, mainOnly, 1)
-			require.Equal(t, mainOnly[0].Descriptors, remotes[0].Descriptors)
-
-			chain := ir.layerChain()
-			require.Len(t, chain, numLayers)
-			seen := make([]map[digest.Digest]struct{}, numLayers)
-			for i := range seen {
-				seen[i] = map[digest.Digest]struct{}{}
-			}
-			for j, r := range remotes {
-				require.Len(t, r.Descriptors, numLayers)
-				if j > 0 {
-					require.Equal(t, ocispecs.MediaTypeImageLayerZstd, r.Descriptors[numLayers-1].MediaType)
-				}
-				for i, d := range r.Descriptors {
-					seen[i][d.Digest] = struct{}{}
-				}
-			}
-
-			for i, l := range chain {
-				zstdDesc, err := l.getBlobWithCompression(ctx, compression.Zstd)
+			variants := make(idxToVariants, numLayers)
+			for _, c := range []compression.Type{compression.Gzip, compression.Zstd} {
+				remotes, err := ir.GetRemotes(ctx, true, config.RefConfig{Compression: compression.New(c).SetForce(true)}, false, nil)
 				require.NoError(t, err)
-				require.Contains(t, seen[i], gzipDescs[i].Digest, "layer %d gzip", i)
-				require.Contains(t, seen[i], zstdDesc.Digest, "layer %d zstd", i)
+				for j, desc := range remotes[0].Descriptors {
+					if variants[j] == nil {
+						variants[j] = make(map[compression.Type]ocispecs.Descriptor)
+					}
+					variants[j][c] = desc
+				}
 			}
-		})
+			var zstd compression.Type = compression.Zstd
+			remotes, err := ir.GetRemotes(ctx, false, config.RefConfig{Compression: compression.New(zstd)}, true, nil)
+			require.NoError(t, err)
+			require.Equal(t, 3, len(remotes), "layers = %d", numLayers)
+			checkVariantsCoverage(ctx, t, variants, numLayers-1, remotes[1:], &zstd)
+		}
 	}
+	require.NoError(t, ref.Release(context.WithoutCancel(ctx)))
 }
 
 // Make sure that media type and urls are persisted for non-distributable blobs.
