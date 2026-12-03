@@ -34,6 +34,9 @@ env:
 jobs:
   test:
     uses: ./.github/workflows/.test.yml
+    permissions:
+      contents: read # same as global permission
+      id-token: write # for Codecov authentication
     with:
       cache_scope: build-integration-tests
       pkgs: ./client ./cmd/buildctl ./worker/containerd ./solver ./frontend
@@ -58,8 +61,6 @@ jobs:
         - pkg: ./cache/remotecache/gha
           worker: oci
           typ: integration
-    secrets:
-      codecov_token: ${{ secrets.CODECOV_TOKEN }}
 
   govulncheck:
     runs-on: ubuntu-26.04
