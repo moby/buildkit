@@ -2612,10 +2612,6 @@ func TestGetRemotes(t *testing.T) {
 	require.NoError(t, eg.Wait())
 }
 
-// checkVariantsCoverage checks that the remotes returned for the "all" option end with a blob of
-// expectCompression and that, for each position in the chain, together they cover every known
-// variant of the blob at that position. The number of remotes is not required to be the number of
-// combinations of the variants.
 func checkVariantsCoverage(ctx context.Context, t *testing.T, variants idxToVariants, remotes []*solver.Remote, expectCompression compression.Type) {
 	if len(remotes) == 0 {
 		return
@@ -2662,9 +2658,6 @@ func checkVariantsCoverage(ctx context.Context, t *testing.T, variants idxToVari
 	}
 }
 
-// TestGetRemotesAllManyLayers makes sure that the number of remotes returned by
-// GetRemotes(all=true) doesn't grow exponentially with the number of layers when
-// every layer is available in more than one compression (https://github.com/moby/buildkit/issues/6088).
 func TestGetRemotesAllManyLayers(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "linux" {
@@ -2690,7 +2683,6 @@ func TestGetRemotesAllManyLayers(t *testing.T) {
 			require.NoError(t, err)
 			defer done(t.Context())
 
-			// Build a chain of lazy gzip layers, like the layers of a pulled base image.
 			contentBuffer := contentutil.NewBuffer()
 			descHandlers := DescHandlers(map[digest.Digest]*DescHandler{})
 			gzipDescs := make([]ocispecs.Descriptor, numLayers)
@@ -2719,18 +2711,14 @@ func TestGetRemotesAllManyLayers(t *testing.T) {
 			defer ref.Release(context.WithoutCancel(ctx))
 			ir := ref.(*immutableRef)
 
-			// A previous build with `compression=zstd,force-compression=true` leaves a zstd variant of every layer.
 			_, err = ir.GetRemotes(ctx, true, config.RefConfig{Compression: compression.New(compression.Zstd).SetForce(true)}, false, nil)
 			require.NoError(t, err)
 
-			// Cache export with `compression=zstd` and no force-compression.
 			refCfg := config.RefConfig{Compression: compression.New(compression.Zstd)}
 			remotes, err := ir.GetRemotes(ctx, false, refCfg, true, nil)
 			require.NoError(t, err)
 			t.Logf("layers=%d remotes=%d", numLayers, len(remotes))
 
-			// There are 2 variants (gzip, zstd) of each layer, so the main remote plus
-			// at most one remote per variant is expected, not 2^(layers-1) combinations.
 			require.GreaterOrEqual(t, len(remotes), 1)
 			require.LessOrEqual(t, len(remotes), 3)
 
@@ -2755,7 +2743,6 @@ func TestGetRemotesAllManyLayers(t *testing.T) {
 				}
 			}
 
-			// Every available blob must still be reachable from some remote.
 			for i, l := range chain {
 				zstdDesc, err := l.getBlobWithCompression(ctx, compression.Zstd)
 				require.NoError(t, err)
