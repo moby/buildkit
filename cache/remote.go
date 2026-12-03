@@ -93,7 +93,7 @@ func appendRemote(parents []*solver.Remote, desc ocispecs.Descriptor, p content.
 		provider := contentutil.NewMultiProvider(pRemote.Provider)
 		provider.Add(desc.Digest, p)
 		res = append(res, &solver.Remote{
-			Descriptors: append(pRemote.Descriptors, desc),
+			Descriptors: append(slices.Clip(pRemote.Descriptors), desc),
 			Provider:    provider,
 		})
 	}
@@ -129,7 +129,11 @@ func getAvailableBlobs(ctx context.Context, cs content.Store, chain *solver.Remo
 		bklog.G(ctx).WithError(err).Warn("failed to walk variant blob") // is not a critical error at this moment.
 	}
 	var res []*solver.Remote
-	for _, desc := range descs {
+	for i := range max(len(descs), len(parents)) {
+		desc := target
+		if i < len(descs) {
+			desc = descs[i]
+		}
 		if len(parents) == 0 { // bottommost ref
 			res = append(res, &solver.Remote{
 				Descriptors: []ocispecs.Descriptor{desc},
@@ -137,7 +141,11 @@ func getAvailableBlobs(ctx context.Context, cs content.Store, chain *solver.Remo
 			})
 			continue
 		}
-		res = append(res, appendRemote(parents, desc, cs)...)
+		parent := parents[0]
+		if i < len(parents) {
+			parent = parents[i]
+		}
+		res = append(res, appendRemote([]*solver.Remote{parent}, desc, cs)...)
 	}
 	if len(res) == 0 {
 		// no available compression blobs for this blob. return the original blob.
