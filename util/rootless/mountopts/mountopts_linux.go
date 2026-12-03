@@ -48,44 +48,33 @@ func UnprivilegedMountFlags(path string) ([]string, error) {
 func FixUp(mounts []mount.Mount) ([]mount.Mount, error) {
 	mounts = slices.Clone(mounts)
 	for i, m := range mounts {
-		var isBind bool
-		for _, o := range m.Options {
-			switch o {
-			case "bind", "rbind":
-				isBind = true
-			}
-		}
-		if !isBind {
-			continue
-		}
-		unpriv, err := UnprivilegedMountFlags(m.Source)
+		opts, err := fixUpOptions(m.Source, m.Options)
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to get unprivileged mount flags for %+v", m)
 		}
-		m.Options = bkslices.Dedupe(append(slices.Clip(m.Options), unpriv...))
-		mounts[i] = m
+		mounts[i].Options = opts
 	}
 	return mounts, nil
 }
 
 func FixUpOCI(mounts []specs.Mount) ([]specs.Mount, error) {
 	for i, m := range mounts {
-		var isBind bool
-		for _, o := range m.Options {
-			switch o {
-			case "bind", "rbind":
-				isBind = true
-			}
-		}
-		if !isBind {
-			continue
-		}
-		unpriv, err := UnprivilegedMountFlags(m.Source)
+		opts, err := fixUpOptions(m.Source, m.Options)
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to get unprivileged mount flags for %+v", m)
 		}
-		m.Options = bkslices.Dedupe(append(slices.Clip(m.Options), unpriv...))
-		mounts[i] = m
+		mounts[i].Options = opts
 	}
 	return mounts, nil
+}
+
+func fixUpOptions(source string, options []string) ([]string, error) {
+	if !slices.Contains(options, "bind") && !slices.Contains(options, "rbind") {
+		return options, nil
+	}
+	flags, err := UnprivilegedMountFlags(source)
+	if err != nil {
+		return nil, err
+	}
+	return bkslices.Dedupe(append(slices.Clip(options), flags...)), nil
 }
