@@ -2,6 +2,7 @@ package history
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"path/filepath"
 	"testing"
@@ -161,4 +162,49 @@ func TestOversizedStatusHistory(t *testing.T) {
 			}
 		})
 	}
+}
+
+func newTestHistoryQueue(t *testing.T) *Queue {
+	t.Helper()
+	openDB := func(name string) *bolt.DB {
+		db, err := bolt.Open(filepath.Join(t.TempDir(), name), 0600, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		return db
+	}
+	store, err := local.NewStore(t.TempDir())
+	require.NoError(t, err)
+	mdb := ctdmetadata.NewDB(openDB("metadata.db"), store, nil)
+	require.NoError(t, mdb.Init(t.Context()))
+	return &Queue{
+		opt:           QueueOpt{DB: openDB("history.db"), GarbageCollect: func(context.Context) error { return nil }},
+		hLeaseManager: leaseutil.WithNamespace(ctdmetadata.NewLeaseManager(mdb), "test_history"),
+		ps:            &pubsub[*controlapi.BuildHistoryEvent]{m: map[*channel[*controlapi.BuildHistoryEvent]]struct{}{}},
+		active:        map[string]*controlapi.BuildHistoryRecord{},
+		refs:          map[string]int{},
+		deleted:       map[string]struct{}{},
+	}
+}
+
+func TestDeleteAfterHistoryReaderExits(t *testing.T) {
+	h := newTestHistoryQueue(t)
+	ctx := t.Context()
+	const ref = "build"
+	require.NoError(t, h.Update(ctx, &controlapi.BuildHistoryEvent{
+		Type:   controlapi.BuildHistoryEventType_COMPLETE,
+		Record: &controlapi.BuildHistoryRecord{Ref: ref},
+	}))
+	require.NoError(t, h.Listen(ctx, &controlapi.BuildHistoryRequest{Ref: ref, EarlyExit: true}, func(*controlapi.BuildHistoryEvent) error {
+		return nil
+	}))
+	require.Empty(t, h.refs)
+	require.NoError(t, h.Delete(ctx, ref))
+	require.Empty(t, h.deleted)
+	require.NoError(t, h.opt.DB.View(func(tx *bolt.Tx) error {
+		require.Nil(t, tx.Bucket([]byte(recordsBucket)).Get([]byte(ref)))
+		return nil
+	}))
+	leases, err := h.hLeaseManager.List(ctx)
+	require.NoError(t, err)
+	require.Empty(t, leases)
 }
