@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/moby/buildkit/cmd/buildkitd/config"
+	"github.com/moby/buildkit/util/appcontext"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
+	"google.golang.org/grpc"
 )
 
 func TestApplyMainFlagsProxyNetwork(t *testing.T) {
@@ -105,4 +110,46 @@ func runConfigFlag(t *testing.T, args []string) string {
 	}
 	require.NoError(t, cmd.Run(t.Context(), append([]string{"buildkitd"}, args...)))
 	return configPath
+}
+
+func TestServeGRPCPreservesListenerError(t *testing.T) {
+	t.Setenv("NOTIFY_SOCKET", "")
+	ctx, timeout := context.WithTimeoutCause(t.Context(), 10*time.Second, errors.New("timed out waiting for listener shutdown"))
+	defer timeout()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	var lc net.ListenConfig
+	failed, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, failed.Close())
+	stopped := make(chan struct{})
+	healthy, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	// gRPC closes the failed listener after Accept returns net.ErrClosed.
+	// Keep the other listener open until the simulated termination signal.
+	go func() {
+		select {
+		case <-stopped:
+			cancel(appcontext.ErrTerminated)
+		case <-ctx.Done():
+		}
+	}()
+	err = serveGRPC(ctx, cancel, grpc.NewServer(), []net.Listener{
+		&notifyCloseListener{Listener: failed, closed: stopped},
+		healthy,
+	})
+	require.ErrorIs(t, context.Cause(ctx), appcontext.ErrTerminated)
+	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+type notifyCloseListener struct {
+	net.Listener
+	closed chan struct{}
+}
+
+func (l *notifyCloseListener) Close() error {
+	close(l.closed)
+	return l.Listener.Close()
 }
