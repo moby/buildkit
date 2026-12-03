@@ -132,6 +132,8 @@ jobs:
           tags: nydus
           skip-integration-tests: 1
           typ: integration
+        - pkg: ./cmd/buildkitd
+          kind: integration
         - pkg: ./cache/remotecache/gha
           worker: oci
           typ: integration
