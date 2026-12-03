@@ -31,6 +31,9 @@ env:
 jobs:
   test:
     uses: ./.github/workflows/.test.yml
+    permissions:
+      contents: read # same as global permission
+      id-token: write # for Codecov authentication
     with:
       cache_scope: frontend-integration-tests
       pkgs: ./frontend/dockerfile
@@ -38,8 +41,6 @@ jobs:
         integration
         dockerfile
       codecov_flags: dockerfile-frontend
-    secrets:
-      codecov_token: ${{ secrets.CODECOV_TOKEN }}
 
   prepare:
     runs-on: ubuntu-26.04

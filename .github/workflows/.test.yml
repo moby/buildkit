@@ -25,9 +25,6 @@ on:
       includes:
         required: false
         type: string
-    secrets:
-      codecov_token:
-        required: false
 
 env:
   GO_VERSION: "1.27"
@@ -101,6 +98,9 @@ jobs:
 
   run:
     runs-on: ubuntu-26.04
+    permissions:
+      contents: read # same as global permission
+      id-token: write # for Codecov authentication
     needs:
       - prepare
     env:
@@ -187,7 +187,7 @@ jobs:
           directory: ./bin/testreports
           flags: ${{ matrix.codecov_flags }}
           disable_file_fixes: true
-          token: ${{ secrets.codecov_token }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
+          use_oidc: true
       -
         name: Generate annotations
         if: always()
