@@ -33,8 +33,10 @@ type Unlazier interface {
 // GetRemotes gets []*solver.Remote from content store for this ref (potentially pulling lazily).
 // Compressionopt can be used to specify the compression type of blobs. If Force is true, the compression
 // type is applied to all blobs in the chain. If Force is false, it's applied only to the newly created
-// layers. If all is true, all available chains that has the specified compression type of topmost blob are
-// appended to the result.
+// layers. If all is true, additional chains that have the specified compression type of topmost blob are
+// appended to the result. These chains together cover every available compression variant of every blob
+// of the ref, but they are not all the possible combinations of these variants as the number of combinations
+// grows exponentially with the number of layers (see getAvailableBlobs).
 // Note: Use WorkerRef.GetRemotes instead as moby integration requires custom GetRemotes implementation.
 func (sr *immutableRef) GetRemotes(ctx context.Context, createIfNeeded bool, refCfg config.RefConfig, all bool, s session.Group) ([]*solver.Remote, error) {
 	ctx, done, err := leaseutil.WithLease(ctx, sr.cm.LeaseManager, leaseutil.MakeTemporary)
@@ -53,8 +55,8 @@ func (sr *immutableRef) GetRemotes(ctx context.Context, createIfNeeded bool, ref
 		return []*solver.Remote{remote}, nil // early return if compression variants aren't required
 	}
 
-	// Search all available remotes that has the topmost blob with the specified
-	// compression with all combination of compressions
+	// Search the available remotes that have the topmost blob with the specified
+	// compression, covering all the available compressions of the parent blobs.
 	res := []*solver.Remote{remote}
 	topmost, parentChain := remote.Descriptors[len(remote.Descriptors)-1], remote.Descriptors[:len(remote.Descriptors)-1]
 	vDesc, err := getBlobWithCompression(ctx, sr.cm.ContentStore, topmost, refCfg.Compression.Type)
@@ -69,14 +71,8 @@ func (sr *immutableRef) GetRemotes(ctx context.Context, createIfNeeded bool, ref
 			Provider:    sr.cm.ContentStore,
 		})
 	} else {
-		// get parents with all combination of all available compressions.
-		parents, err := getAvailableBlobs(ctx, sr.cm.ContentStore, &solver.Remote{
-			Descriptors: parentChain,
-			Provider:    remote.Provider,
-		})
-		if err != nil {
-			return nil, err
-		}
+		// get parents covering all available compressions.
+		parents := getAvailableBlobs(ctx, sr.cm.ContentStore, parentChain)
 		variants = appendRemote(parents, vDesc, sr.cm.ContentStore)
 	}
 
@@ -93,60 +89,73 @@ func appendRemote(parents []*solver.Remote, desc ocispecs.Descriptor, p content.
 		provider := contentutil.NewMultiProvider(pRemote.Provider)
 		provider.Add(desc.Digest, p)
 		res = append(res, &solver.Remote{
-			Descriptors: append(pRemote.Descriptors, desc),
+			Descriptors: append(slices.Clone(pRemote.Descriptors), desc),
 			Provider:    provider,
 		})
 	}
 	return
 }
 
-func getAvailableBlobs(ctx context.Context, cs content.Store, chain *solver.Remote) ([]*solver.Remote, error) {
-	if len(chain.Descriptors) == 0 {
-		return nil, nil
+// getAvailableBlobs returns remotes for the passed chain of descriptors that
+// together cover every compression variant available in the content store for
+// every blob of the chain.
+//
+// The remotes are not the cartesian product of the variants of each layer, as
+// that grows exponentially with the length of the chain (c^layers for c
+// variants per layer) and quickly exhausts memory for images with many layers
+// (https://github.com/moby/buildkit/issues/6088). Instead, the n-th remote picks
+// the n-th variant of every layer, reusing the first one for layers that have
+// fewer variants. The first remote therefore always consists of the passed
+// descriptors, and the number of remotes is the largest number of variants of any
+// single layer.
+func getAvailableBlobs(ctx context.Context, cs content.Store, descs []ocispecs.Descriptor) []*solver.Remote {
+	if len(descs) == 0 {
+		return nil
 	}
-	target, parentChain := chain.Descriptors[len(chain.Descriptors)-1], chain.Descriptors[:len(chain.Descriptors)-1]
-	parents, err := getAvailableBlobs(ctx, cs, &solver.Remote{
-		Descriptors: parentChain,
-		Provider:    chain.Provider,
-	})
-	if err != nil {
-		return nil, err
+	variants := make([][]ocispecs.Descriptor, len(descs))
+	width := 1
+	for i, target := range descs {
+		variants[i] = getBlobVariants(ctx, cs, target)
+		width = max(width, len(variants[i]))
 	}
-	var descs []ocispecs.Descriptor
+	res := make([]*solver.Remote, 0, width)
+	for n := range width {
+		remote := &solver.Remote{
+			Descriptors: make([]ocispecs.Descriptor, len(variants)),
+			Provider:    cs,
+		}
+		for i, vs := range variants {
+			if n < len(vs) {
+				remote.Descriptors[i] = vs[n]
+			} else {
+				remote.Descriptors[i] = vs[0]
+			}
+		}
+		res = append(res, remote)
+	}
+	return res
+}
+
+// getBlobVariants returns the passed blob followed by its compression variants
+// found in the content store, without duplicates. Variants are sorted by digest
+// to keep the result deterministic.
+func getBlobVariants(ctx context.Context, cs content.Store, target ocispecs.Descriptor) []ocispecs.Descriptor {
+	res := []ocispecs.Descriptor{target}
 	if err := walkBlob(ctx, cs, target, func(desc ocispecs.Descriptor) bool {
-		// Nothing prevents this function from being called multiple times for the same descriptor.
-		// So we need to make sure we don't add the same descriptor again.
-		// Looping over the list is preferable:
-		// 1. to avoid using a map, which don't preserve the order of descriptors,
-		// 2. descs will have a length the number of compression variants for a blob, which is usually very small
-		if !slices.ContainsFunc(descs, func(d ocispecs.Descriptor) bool {
+		// walkBlob can call this function more than once for the same descriptor.
+		if !slices.ContainsFunc(res, func(d ocispecs.Descriptor) bool {
 			return d.Digest == desc.Digest
 		}) {
-			descs = append(descs, desc)
+			res = append(res, desc)
 		}
 		return true
 	}); err != nil {
 		bklog.G(ctx).WithError(err).Warn("failed to walk variant blob") // is not a critical error at this moment.
 	}
-	var res []*solver.Remote
-	for _, desc := range descs {
-		if len(parents) == 0 { // bottommost ref
-			res = append(res, &solver.Remote{
-				Descriptors: []ocispecs.Descriptor{desc},
-				Provider:    cs,
-			})
-			continue
-		}
-		res = append(res, appendRemote(parents, desc, cs)...)
-	}
-	if len(res) == 0 {
-		// no available compression blobs for this blob. return the original blob.
-		if len(parents) == 0 { // bottommost ref
-			return []*solver.Remote{chain}, nil
-		}
-		return appendRemote(parents, target, chain.Provider), nil
-	}
-	return res, nil
+	slices.SortFunc(res[1:], func(a, b ocispecs.Descriptor) int {
+		return strings.Compare(a.Digest.String(), b.Digest.String())
+	})
+	return res
 }
 
 func (sr *immutableRef) getRemote(ctx context.Context, createIfNeeded bool, refCfg config.RefConfig, s session.Group) (*solver.Remote, error) {
