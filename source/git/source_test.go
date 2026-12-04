@@ -986,6 +986,301 @@ func testFetchByTag(t *testing.T, tag, expectedCommitSubject string, isAnnotated
 		require.Contains(t, strings.TrimSpace(string(gitLogOutput)), expectedCommitSubject)
 	}
 }
+
+func TestFetchForgedTagPeelSHA1(t *testing.T) {
+	testFetchForgedTagPeel(t, "sha1")
+}
+
+func TestFetchForgedTagPeelSHA256(t *testing.T) {
+	testFetchForgedTagPeel(t, "sha256")
+}
+
+// testFetchForgedTagPeel checks that a remote advertising a false peeled
+// commit for a tag (refs/tags/<tag>^{} in ls-remote) can not get the real tag
+// target stored under the advertised commit's cache key, and can not make
+// signature verification check the advertised commit instead of the real
+// target.
+func testFetchForgedTagPeel(t *testing.T, format string) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+	t.Parallel()
+
+	// setup returns a repo where tag peels are advertised as commit
+	// "initial" (a/v1.2.3), which contains only the file "abc".
+	setup := func(t *testing.T, tags ...string) (context.Context, *Source, gitRepoFixture, string) {
+		ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+		ctx = logProgressStreams(ctx, t)
+		gs := setupGitSource(t, t.TempDir())
+		repo := setupGitRepo(t, format)
+
+		forged := revParse(t, repo, "a/v1.2.3")
+
+		for _, tag := range tags {
+			forgeTagPeel(t, repo, tag, forged)
+		}
+		return ctx, gs, repo, forged
+	}
+
+	// snapshotCommit returns the snapshot for commit sha.
+	snapshotCommit := func(ctx context.Context, t *testing.T, gs *Source, repo gitRepoFixture, sha string) cache.ImmutableRef {
+		g, err := gs.Resolve(ctx, &GitIdentifier{Remote: repo.mainURL, Ref: sha}, nil, nil)
+		require.NoError(t, err)
+		key, _, _, _, err := g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+		require.Equal(t, sha, key)
+
+		ref, err := g.Snapshot(ctx, nil)
+		require.NoError(t, err)
+		return ref
+	}
+
+	// requireNotPoisoned checks that the snapshot for commit sha has the
+	// contents of that commit and not of the tag's real target.
+	requireNotPoisoned := func(ctx context.Context, t *testing.T, gs *Source, repo gitRepoFixture, sha string) {
+		ref := snapshotCommit(ctx, t, gs, repo, sha)
+		defer ref.Release(context.WithoutCancel(ctx))
+
+		mount, err := ref.Mount(ctx, true, nil)
+		require.NoError(t, err)
+		lm := snapshot.LocalMounter(mount)
+		dir, err := lm.Mount()
+		require.NoError(t, err)
+		defer lm.Unmount()
+
+		_, err = os.Lstat(filepath.Join(dir, "abc"))
+		require.NoError(t, err)
+		_, err = os.Lstat(filepath.Join(dir, "def"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+
+	for _, tag := range []string{"v1.2.3", "lightweight-tag"} {
+		t.Run(tag, func(t *testing.T) {
+			t.Parallel()
+			ctx, gs, repo, forged := setup(t, tag)
+
+			g, err := gs.Resolve(ctx, &GitIdentifier{Remote: repo.mainURL, Ref: tag}, nil, nil)
+			require.NoError(t, err)
+
+			// the cache key is the advertised commit, so ls-remote alone
+			// is enough for cache hits
+			key, _, _, _, err := g.CacheKey(ctx, nil, 0)
+			require.NoError(t, err)
+			require.Equal(t, forged, key)
+
+			_, err = g.Snapshot(ctx, nil)
+			require.ErrorContains(t, err, "but the remote advertised "+forged)
+
+			requireNotPoisoned(ctx, t, gs, repo, forged)
+		})
+	}
+
+	// a checksum pin on the tag must not be satisfied by a cache hit for
+	// the advertised commit
+	t.Run("pinned", func(t *testing.T) {
+		t.Parallel()
+		ctx, gs, repo, forged := setup(t, "v1.2.3", "lightweight-tag")
+
+		ref := snapshotCommit(ctx, t, gs, repo, forged)
+		defer ref.Release(context.WithoutCancel(ctx))
+
+		for _, tag := range []string{"v1.2.3", "lightweight-tag"} {
+			g, err := gs.Resolve(ctx, &GitIdentifier{Remote: repo.mainURL, Ref: tag, Checksum: revParse(t, repo, tag)}, nil, nil)
+			require.NoError(t, err)
+			_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+			require.ErrorContains(t, err, "but the remote advertised "+forged, tag)
+		}
+	})
+
+	// with KeepGitDir the cache key is the tag, so a pin on the advertised
+	// commit must not be satisfied by a cache hit for the tag
+	t.Run("keep-git-dir", func(t *testing.T) {
+		t.Parallel()
+		ctx, gs, repo, forged := setup(t, "v1.2.3")
+
+		g, err := gs.Resolve(ctx, &GitIdentifier{Remote: repo.mainURL, Ref: "v1.2.3", KeepGitDir: true}, nil, nil)
+		require.NoError(t, err)
+		ref, err := g.Snapshot(ctx, nil)
+		require.NoError(t, err)
+		defer ref.Release(context.WithoutCancel(ctx))
+
+		g, err = gs.Resolve(ctx, &GitIdentifier{Remote: repo.mainURL, Ref: "v1.2.3", KeepGitDir: true, Checksum: forged}, nil, nil)
+		require.NoError(t, err)
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.ErrorContains(t, err, "expected checksum to match "+forged)
+	})
+
+	t.Run("signature", func(t *testing.T) {
+		t.Parallel()
+		requireSignFixtures(t)
+		ctx, gs, repo, forged := setup(t, "v1.2.3")
+
+		// the advertised commit is signed by user1 gpg; v1.2.3 is a tag
+		// signed by user2 ssh pointing to a commit not signed by user1 gpg
+		fixturesRoot, err := os.OpenRoot(os.Getenv(signFixturesPathEnv))
+		require.NoError(t, err)
+		defer fixturesRoot.Close()
+		pubKey, err := fixturesRoot.ReadFile("user1.gpg.pub")
+		require.NoError(t, err)
+
+		// fetch the advertised commit into the shared repo first
+		g, err := gs.Resolve(ctx, &GitIdentifier{
+			Remote:          repo.mainURL,
+			Ref:             "a/v1.2.3",
+			VerifySignature: &GitSignatureVerifyOptions{PubKey: pubKey},
+		}, nil, nil)
+		require.NoError(t, err)
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+
+		g, err = gs.Resolve(ctx, &GitIdentifier{
+			Remote:          repo.mainURL,
+			Ref:             "v1.2.3",
+			VerifySignature: &GitSignatureVerifyOptions{PubKey: pubKey},
+		}, nil, nil)
+		require.NoError(t, err)
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.ErrorContains(t, err, "but the remote advertised "+forged)
+
+		requireNotPoisoned(ctx, t, gs, repo, forged)
+
+		// with KeepGitDir, a validly signed tag must still peel to a pin on
+		// the advertised commit
+		tagPubKey, err := fixturesRoot.ReadFile("user2.ssh.pub")
+		require.NoError(t, err)
+		g, err = gs.Resolve(ctx, &GitIdentifier{
+			Remote:          repo.mainURL,
+			Ref:             "v1.2.3",
+			KeepGitDir:      true,
+			Checksum:        forged,
+			VerifySignature: &GitSignatureVerifyOptions{PubKey: tagPubKey},
+		}, nil, nil)
+		require.NoError(t, err)
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.ErrorContains(t, err, "expected checksum to match "+forged)
+	})
+
+	// with KeepGitDir, a validly signed tag pinned to its real target passes
+	t.Run("signature-keep-git-dir", func(t *testing.T) {
+		t.Parallel()
+		requireSignFixtures(t)
+		ctx, gs, repo, _ := setup(t)
+
+		fixturesRoot, err := os.OpenRoot(os.Getenv(signFixturesPathEnv))
+		require.NoError(t, err)
+		defer fixturesRoot.Close()
+		tagPubKey, err := fixturesRoot.ReadFile("user2.ssh.pub")
+		require.NoError(t, err)
+
+		g, err := gs.Resolve(ctx, &GitIdentifier{
+			Remote:          repo.mainURL,
+			Ref:             "v1.2.3",
+			KeepGitDir:      true,
+			Checksum:        revParse(t, repo, "v1.2.3^{}"),
+			VerifySignature: &GitSignatureVerifyOptions{PubKey: tagPubKey},
+		}, nil, nil)
+		require.NoError(t, err)
+		key, _, _, _, err := g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+		require.Equal(t, revParse(t, repo, "v1.2.3")+".git#refs/tags/v1.2.3", key)
+	})
+}
+
+func TestFetchTreeTagSHA1(t *testing.T) {
+	testFetchTreeTag(t, "sha1")
+}
+
+func TestFetchTreeTagSHA256(t *testing.T) {
+	testFetchTreeTag(t, "sha256")
+}
+
+// testFetchTreeTag checks that an annotated tag pointing to a tree can be
+// built: its advertised peel is the tree, not a commit.
+func testFetchTreeTag(t *testing.T, format string) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+	t.Parallel()
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+	ctx = logProgressStreams(ctx, t)
+	gs := setupGitSource(t, t.TempDir())
+	repo := setupGitRepo(t, format)
+	runShell(t, repo.mainPath, `git tag -a -m "tree tag" tree-tag "a/v1.2.3^{tree}"`)
+	tagSha := revParse(t, repo, "tree-tag")
+	treeSha := revParse(t, repo, "tree-tag^{}")
+
+	for _, tc := range []struct {
+		id  *GitIdentifier
+		key string
+	}{
+		{&GitIdentifier{Remote: repo.mainURL, Ref: "tree-tag"}, treeSha},
+		{&GitIdentifier{Remote: repo.mainURL, Ref: "tree-tag", Checksum: tagSha}, treeSha},
+		{&GitIdentifier{Remote: repo.mainURL, Ref: "tree-tag", Checksum: treeSha}, treeSha},
+		{&GitIdentifier{Remote: repo.mainURL, Ref: "tree-tag", KeepGitDir: true, Checksum: treeSha}, tagSha + ".git#refs/tags/tree-tag"},
+	} {
+		g, err := gs.Resolve(ctx, tc.id, nil, nil)
+		require.NoError(t, err)
+		key, _, _, _, err := g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+		require.Equal(t, tc.key, key)
+		if tc.id.KeepGitDir {
+			continue // a tree can not be checked out with KeepGitDir
+		}
+
+		ref, err := g.Snapshot(ctx, nil)
+		require.NoError(t, err)
+		mount, err := ref.Mount(ctx, true, nil)
+		require.NoError(t, err)
+		lm := snapshot.LocalMounter(mount)
+		dir, err := lm.Mount()
+		require.NoError(t, err)
+		_, err = os.Lstat(filepath.Join(dir, "abc"))
+		require.NoError(t, err)
+		require.NoError(t, lm.Unmount())
+		require.NoError(t, ref.Release(context.WithoutCancel(ctx)))
+	}
+}
+
+func revParse(t *testing.T, repo gitRepoFixture, rev string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", "rev-parse", rev)
+	cmd.Dir = repo.mainPath
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	return strings.TrimSpace(string(out))
+}
+
+// forgeTagPeel makes the served repo advertise peel as the commit that tag
+// points to (refs/tags/<tag>^{}), without changing the tag itself. A Git
+// server takes the peeled value from packed-refs without checking it.
+func forgeTagPeel(t *testing.T, repo gitRepoFixture, tag, peel string) {
+	t.Helper()
+	runShell(t, repo.mainPath, "git pack-refs --all")
+
+	root, err := os.OpenRoot(repo.mainPath)
+	require.NoError(t, err)
+	defer root.Close()
+	const packedRefs = ".git/packed-refs"
+	dt, err := root.ReadFile(packedRefs)
+	require.NoError(t, err)
+	lines := strings.Split(string(dt), "\n")
+	var out []string
+	found := false
+	for i := 0; i < len(lines); i++ {
+		out = append(out, lines[i])
+		if !strings.HasSuffix(lines[i], " refs/tags/"+tag) {
+			continue
+		}
+		found = true
+		if i+1 < len(lines) && strings.HasPrefix(lines[i+1], "^") {
+			i++ // replace the existing peeled line
+		}
+		out = append(out, "^"+peel)
+	}
+	require.True(t, found, "tag %s not in packed-refs:\n%s", tag, dt)
+	require.NoError(t, root.WriteFile(packedRefs, []byte(strings.Join(out, "\n")), 0644))
+}
+
 func TestFetchAnnotatedTagAfterCloneSHA1(t *testing.T) {
 	testFetchAnnotatedTagAfterClone(t, "sha1")
 }
