@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3205,4 +3208,125 @@ func captureProgressLogs(ctx context.Context, t *testing.T) (context.Context, *p
 		}
 	}()
 	return ctx, buf
+}
+
+func TestFetchErrorUnlocksOnceSHA1(t *testing.T) {
+	testFetchErrorUnlocksOnce(t, "sha1")
+}
+
+func TestFetchErrorUnlocksOnceSHA256(t *testing.T) {
+	testFetchErrorUnlocksOnce(t, "sha256")
+}
+
+// testFetchErrorUnlocksOnce checks that a fetch failing after the fetch
+// releases the remote lock exactly once, also when another caller is waiting
+// for it.
+func testFetchErrorUnlocksOnce(t *testing.T, format string) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+	t.Parallel()
+	const timeout = time.Minute
+
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+	ctx = logProgressStreams(ctx, t)
+	gs := setupGitSource(t, t.TempDir())
+	repo := setupGitRepo(t, format)
+
+	// the proxy holds the first request once block is set, until released
+	u, err := url.Parse(repo.mainURL)
+	require.NoError(t, err)
+	repoPath := u.Path
+	u.Path = ""
+	proxy := httputil.NewSingleHostReverseProxy(u)
+	var block atomic.Bool
+	var blockOnce sync.Once
+	fetching := make(chan struct{})
+	release := make(chan struct{})
+	releaseFetch := sync.OnceFunc(func() { close(release) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if block.Load() {
+			blockOnce.Do(func() {
+				close(fetching)
+				<-release
+			})
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer releaseFetch()
+	remote := srv.URL + repoPath
+
+	// fetch the tag into the shared repo, then move it in the remote
+	g, err := gs.Resolve(ctx, &GitIdentifier{Remote: remote, Ref: "lightweight-tag"}, nil, nil)
+	require.NoError(t, err)
+	ref, err := g.Snapshot(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, ref.Release(context.WithoutCancel(ctx)))
+
+	runShell(t, repo.mainPath, "git tag -f lightweight-tag a/v1.2.3")
+	cmd := exec.CommandContext(t.Context(), "git", "rev-parse", "lightweight-tag")
+	cmd.Dir = repo.mainPath
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	moved := strings.TrimSpace(string(out))
+
+	// the stale refs/tags/lightweight-tag in the shared repo shadows
+	// tags/lightweight-tag, so the checksum check after the fetch fails
+	g, err = gs.Resolve(ctx, &GitIdentifier{Remote: remote, Ref: "tags/lightweight-tag", Checksum: moved}, nil, nil)
+	require.NoError(t, err)
+	_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+	require.NoError(t, err)
+	block.Store(true)
+
+	snapshotErr := make(chan error, 1)
+	wg.Go(func() {
+		_, err := g.Snapshot(ctx, nil)
+		snapshotErr <- err
+	})
+	select {
+	case <-fetching: // Snapshot holds the remote lock
+	case err := <-snapshotErr:
+		t.Fatalf("snapshot returned before fetching: %v", err)
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for the fetch")
+	}
+
+	locked := make(chan struct{})
+	go func() {
+		gs.locker.Lock(remote)
+		close(locked)
+	}()
+	unlocked := false
+	defer func() {
+		// join the goroutine, releasing the lock if the test failed early
+		select {
+		case <-locked:
+			if !unlocked {
+				gs.locker.Unlock(remote)
+			}
+		case <-time.After(timeout):
+		}
+	}()
+	// best effort: let the goroutine wait for the lock before the fetch
+	// fails. If it is not waiting yet, the test passes without covering it.
+	time.Sleep(100 * time.Millisecond)
+	releaseFetch()
+
+	select {
+	case err := <-snapshotErr:
+		require.ErrorContains(t, err, "expected checksum to match "+moved)
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for snapshot")
+	}
+	select {
+	case <-locked:
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for the lock")
+	}
+	// still held by the goroutine, so the lock must exist
+	unlocked = true
+	require.NoError(t, gs.locker.Unlock(remote))
 }
