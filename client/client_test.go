@@ -163,6 +163,7 @@ var allTests = []func(t *testing.T, sb integration.Sandbox){
 	// client_git_source_test.go
 	testGitBundleRoundTrip,
 	testGitBundleRoundTripRegistry,
+	testGitBundleTagOffline,
 	testGitResolveMutatedSource,
 	testGitResolveCacheAfterFailure,
 	testGitResolveSourceMetadata,
