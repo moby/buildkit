@@ -1017,7 +1017,9 @@ func newWorkerController(c *cli.Command, wiOpt workerInitializerOpt) (*worker.Co
 		return nil, err
 	}
 	bklog.L.Infof("found %d workers, default=%q", nWorkers, defaultWorker.ID())
-	bklog.L.Warn("currently, only the default worker can be used.")
+	if nWorkers > 1 {
+		bklog.L.Warn("currently, only the default worker can be used.")
+	}
 	return wc, nil
 }
 
