@@ -24,6 +24,10 @@ func Shutdown() context.Context {
 	return shutdownContext
 }
 
+// ErrTerminated is the cancellation cause of Context once the first
+// termination signal arrives. It marks a requested shutdown, not a failure.
+var ErrTerminated = errors.New("got SIGTERM/SIGINT, forcing shutdown")
+
 var (
 	appContext       context.Context
 	shutdownContext  context.Context
@@ -50,11 +54,10 @@ func initContexts() {
 		// will clean it up.
 		go func() {
 			<-signals
-			err := errors.New("got SIGTERM/SIGINT, forcing shutdown")
-			cancel(err)
+			cancel(ErrTerminated)
 
 			<-signals
-			err = errors.New("got 2 SIGTERM/SIGINTs, skipping shutdown")
+			err := errors.New("got 2 SIGTERM/SIGINTs, skipping shutdown")
 			shutdownCancel(err)
 
 			<-signals
