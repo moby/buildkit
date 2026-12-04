@@ -95,7 +95,8 @@ type cacheRecord struct {
 	// dead means record is marked as deleted
 	dead bool
 
-	mountCache snapshot.Mountable
+	mountCache   snapshot.Mountable
+	hasViewLease bool
 
 	sizeG flightcontrol.Group[int64]
 
@@ -411,6 +412,7 @@ func (cr *cacheRecord) mount(ctx context.Context) (_ snapshot.Mountable, rerr er
 		mountSnapshotID = cr.equalMutable.getSnapshotID()
 	} else {
 		mountSnapshotID = cr.viewSnapshotID()
+		cr.hasViewLease = true
 		if _, err := cr.cm.LeaseManager.Create(ctx, func(l *leases.Lease) error {
 			l.ID = cr.viewLeaseID()
 			l.Labels = map[string]string{
@@ -422,7 +424,9 @@ func (cr *cacheRecord) mount(ctx context.Context) (_ snapshot.Mountable, rerr er
 		}
 		defer func() {
 			if rerr != nil {
-				cr.cm.LeaseManager.Delete(context.TODO(), leases.Lease{ID: cr.viewLeaseID()})
+				if err := cr.cm.LeaseManager.Delete(context.TODO(), leases.Lease{ID: cr.viewLeaseID()}); err == nil || cerrdefs.IsNotFound(err) {
+					cr.hasViewLease = false
+				}
 			}
 		}()
 		if err := cr.cm.LeaseManager.AddResource(ctx, leases.Lease{ID: cr.viewLeaseID()}, leases.Resource{
@@ -1546,8 +1550,11 @@ func (sr *immutableRef) release(ctx context.Context) (rerr error) {
 		if sr.equalMutable != nil {
 			sr.equalMutable.release(ctx)
 		} else {
-			if err := sr.cm.LeaseManager.Delete(ctx, leases.Lease{ID: sr.viewLeaseID()}); err != nil && !cerrdefs.IsNotFound(err) {
-				return err
+			if sr.hasViewLease {
+				if err := sr.cm.LeaseManager.Delete(ctx, leases.Lease{ID: sr.viewLeaseID()}); err != nil && !cerrdefs.IsNotFound(err) {
+					return err
+				}
+				sr.hasViewLease = false
 			}
 			sr.mountCache = nil
 		}
