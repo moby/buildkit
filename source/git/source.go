@@ -1013,9 +1013,11 @@ func (gs *gitSourceHandler) tryRemoteFetch(ctx context.Context, jobCtx solver.Jo
 			gs.cacheCommit = gs.src.Checksum
 		}
 		// If the pinned commit is already present in the shared bare
-		// repo (from a prior origin or bundle fetch), skip staging
-		// entirely. The doFetch check below will no-op the fetch.
-		if _, err := repo.Run(ctx, "cat-file", "-e", gs.src.Checksum+"^{commit}"); err != nil {
+		// repo (from a prior origin or bundle fetch) and the ref is that
+		// commit, the doFetch check below will no-op the fetch. A
+		// symbolic ref is still fetched, so it must come from the bundle
+		// rather than the origin.
+		if _, err := repo.Run(ctx, "cat-file", "-e", gs.src.Checksum+"^{commit}"); err != nil || !gitutil.IsCommitSHA(gs.src.Ref) {
 			// Reuse the staged bundle if CacheKey or the eager bundle-format
 			// probe above already built one. ensureStagedBundle owns the
 			// teardown (wired to jobCtx.Cleanup on first call), so the
