@@ -7,7 +7,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/moby/buildkit/util/bklog"
 	"github.com/moby/buildkit/util/tracing/detect"
+
 	//nolint:staticcheck // Jaeger still supported for compatibility
 	"go.opentelemetry.io/otel/exporters/jaeger"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -23,6 +25,7 @@ func jaegerExporter() (sdktrace.SpanExporter, error) {
 		return nil, nil
 	}
 
+	bklog.G(context.TODO()).Warn("jaeger exporter is deprecated, please use otlp exporter instead")
 	endpoint := envOr("OTEL_EXPORTER_JAEGER_ENDPOINT", "http://localhost:14250")
 	host := envOr("OTEL_EXPORTER_JAEGER_HOST", "localhost")
 	port := envOr("OTEL_EXPORTER_JAEGER_PORT", "6831")
