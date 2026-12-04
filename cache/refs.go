@@ -1545,7 +1545,7 @@ func (sr *immutableRef) release(ctx context.Context) (rerr error) {
 	if len(sr.refs) == 0 {
 		if sr.equalMutable != nil {
 			sr.equalMutable.release(ctx)
-		} else {
+		} else if sr.mountCache != nil {
 			if err := sr.cm.LeaseManager.Delete(ctx, leases.Lease{ID: sr.viewLeaseID()}); err != nil && !cerrdefs.IsNotFound(err) {
 				return err
 			}

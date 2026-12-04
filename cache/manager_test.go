@@ -4128,3 +4128,79 @@ func (c *chainRefChecker) Exists(_ string, blobs []digest.Digest) bool {
 	defer c.mu.Unlock()
 	return c.chain != nil && slices.Equal(c.chain, blobs)
 }
+
+type viewLeaseDeleteCounter struct {
+	leases.Manager
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (m *viewLeaseDeleteCounter) Delete(ctx context.Context, lease leases.Lease, opts ...leases.DeleteOpt) error {
+	m.mu.Lock()
+	m.counts[lease.ID]++
+	m.mu.Unlock()
+	return m.Manager.Delete(ctx, lease, opts...)
+}
+
+func (m *viewLeaseDeleteCounter) count(id string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.counts[id]
+}
+
+func TestImmutableRefReleaseViewLease(t *testing.T) {
+	t.Parallel()
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+
+	co, cleanup, err := newCacheManager(ctx, t, cmOpt{})
+	require.NoError(t, err)
+	defer cleanup()
+
+	cm := co.manager.(*cacheManager)
+	lm := &viewLeaseDeleteCounter{Manager: cm.LeaseManager, counts: map[string]int{}}
+	cm.LeaseManager = lm
+
+	mr, err := cm.New(ctx, nil, nil)
+	require.NoError(t, err)
+	ir, err := mr.Commit(ctx)
+	require.NoError(t, err)
+	require.NoError(t, ir.SetCachePolicyRetain())
+	require.NoError(t, ir.Finalize(ctx))
+	id := ir.ID()
+	viewLeaseID := id + "-view"
+	require.NoError(t, ir.Release(ctx))
+
+	// Unmounted finalized refs should not trigger LeaseManager.Delete.
+	for range 5 {
+		ref, err := cm.Get(ctx, id, nil, NoUpdateLastUsed)
+		require.NoError(t, err)
+		require.NoError(t, ref.Release(ctx))
+	}
+	require.Equal(t, 0, lm.count(viewLeaseID))
+
+	// Mounted refs must still delete the view lease when the last ref is released.
+	ref1, err := cm.Get(ctx, id, nil, NoUpdateLastUsed)
+	require.NoError(t, err)
+	_, err = ref1.Mount(ctx, true, nil)
+	require.NoError(t, err)
+
+	ref2, err := cm.Get(ctx, id, nil, NoUpdateLastUsed)
+	require.NoError(t, err)
+	require.NoError(t, ref1.Release(ctx))
+	require.Equal(t, 0, lm.count(viewLeaseID))
+
+	require.NoError(t, ref2.Release(ctx))
+	require.Equal(t, 1, lm.count(viewLeaseID))
+
+	ls, err := co.lm.List(ctx)
+	require.NoError(t, err)
+	for _, l := range ls {
+		require.NotEqual(t, viewLeaseID, l.ID)
+	}
+
+	// Subsequent unmounted Get+Release after cleanup should not delete again.
+	ref3, err := cm.Get(ctx, id, nil, NoUpdateLastUsed)
+	require.NoError(t, err)
+	require.NoError(t, ref3.Release(ctx))
+	require.Equal(t, 1, lm.count(viewLeaseID))
+}
