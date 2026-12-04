@@ -907,22 +907,14 @@ func (gs *gitSourceHandler) remoteFetch(ctx context.Context, jobCtx solver.JobCo
 		}
 	}
 
-	ref := gs.src.Ref
-	// With fetch-by-commit, the user-provided ref is not written into the
-	// bare repo, so resolve the checksum directly.
-	if gs.src.FetchByCommit && gs.src.Checksum != "" {
-		ref = gs.src.Checksum
-	}
 	git := repo.GitCLI
 	if gs.src.Checksum != "" {
-		actualHashBuf, err := repo.Run(ctx, "rev-parse", ref)
-		if err != nil {
-			return nil, errors.Wrapf(err, "failed to rev-parse %s for %s", ref, urlutil.RedactCredentials(gs.src.Remote))
-		}
-		actualHash := strings.TrimSpace(string(actualHashBuf))
+		// Check the fetched object, not the ref name: a short name can
+		// resolve to another ref in the shared repo.
+		actualHash := gs.cacheCommit
 		if !strings.HasPrefix(actualHash, gs.src.Checksum) {
 			retErr := errors.Errorf("expected checksum to match %s, got %s", gs.src.Checksum, actualHash)
-			actualHashBuf2, err := git.Run(ctx, "rev-parse", ref+"^{}")
+			actualHashBuf2, err := git.Run(ctx, "rev-parse", actualHash+"^{}")
 			if err != nil {
 				return nil, retErr
 			}
@@ -1248,11 +1240,8 @@ func (gs *gitSourceHandler) checkout(ctx context.Context, repo *gitRepo, g sessi
 	}
 	// In bundle mode, if the user did not supply a symbolic Ref (empty or
 	// a SHA), fall back to the pinned checksum so the downstream
-	// `git checkout` / `git fetch` has a valid tip. With a symbolic ref
-	// present, use it as-is: bundle import lands refs in the natural
-	// refs/heads/* / refs/tags/* namespace in the shared bare repo, so
-	// `git checkout <ref>` and `git fetch origin <ref>` resolve it
-	// normally and the resulting .git carries the natural ref name.
+	// `git fetch` has a valid tip. With a symbolic ref present, use it
+	// as-is so the resulting .git carries the natural ref name.
 	if gs.src.Bundle != "" && (ref == "" || gitutil.IsCommitSHA(ref)) {
 		ref = gs.src.Checksum
 		refOrCommit = ref
@@ -1314,19 +1303,43 @@ func (gs *gitSourceHandler) checkout(ctx context.Context, repo *gitRepo, g sessi
 			return nil, err
 		}
 
-		gitCatFileBuf, err := git.Run(ctx, "cat-file", "-t", refOrCommit)
+		gitCatFileBuf, err := git.Run(ctx, "cat-file", "-t", gs.cacheCommit)
 		if err != nil {
 			return nil, err
 		}
 		isAnnotatedTag := strings.TrimSpace(string(gitCatFileBuf)) == "tag"
 
+		// A short name can resolve to another ref in the shared repo. Fetch
+		// by it only if it names the verified object, so tags that git
+		// auto-follows to the same name do not conflict; otherwise fetch by
+		// the full name tryRemoteFetch stored the verified object under.
+		// With fetch-by-commit, tryRemoteFetch stores the object under the
+		// full name only when it fetches it, so check that name and fetch
+		// the object itself if it does not name it.
+		srcRef := ref
+		if !gitutil.IsCommitSHA(ref) {
+			tagRef := "refs/tags/" + strings.TrimPrefix(ref, "refs/tags/")
+			name := ref
+			if gs.src.FetchByCommit {
+				name = tagRef
+			}
+			dt, err := git.Run(ctx, "rev-parse", "--verify", name)
+			switch {
+			case err == nil && strings.TrimSpace(string(dt)) == gs.cacheCommit:
+				srcRef = name
+			case gs.src.FetchByCommit:
+				srcRef = gs.cacheCommit
+			default:
+				srcRef = tagRef
+			}
+		}
 		pullref := ref
 		if isAnnotatedTag {
 			targetRef := pullref
 			if !strings.HasPrefix(pullref, "refs/tags/") {
 				targetRef = "refs/tags/" + pullref
 			}
-			pullref += ":" + targetRef
+			pullref = srcRef + ":" + targetRef
 		} else if gs.src.FetchByCommit && ref != refOrCommit {
 			// Fetch the commit object from the bare repo and save it under the
 			// user-provided ref name in the checkout clone. The ref does not
@@ -1339,7 +1352,7 @@ func (gs *gitSourceHandler) checkout(ctx context.Context, repo *gitRepo, g sessi
 				return nil, err
 			}
 		} else {
-			pullref += ":" + pullref
+			pullref = srcRef + ":" + pullref
 		}
 		_, err = checkoutGit.Run(ctx, "fetch", "-u", "--depth=1", "--", "origin", pullref)
 		if err != nil {
@@ -1369,7 +1382,9 @@ func (gs *gitSourceHandler) checkout(ctx context.Context, repo *gitRepo, g sessi
 			}
 		}
 		checkoutGit := git.New(gitutil.WithWorkTree(cd), gitutil.WithGitDir(gitDir))
-		_, err = checkoutGit.Run(ctx, "checkout", "--no-overlay", refOrCommit, "--", ".")
+		// check out the verified object, not the ref name; ^{tree} also
+		// keeps checkout from taking it as a branch name
+		_, err = checkoutGit.Run(ctx, "checkout", "--no-overlay", gs.cacheCommit+"^{tree}", "--", ".")
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to checkout remote %s", urlutil.RedactCredentials(gs.src.Remote))
 		}
@@ -1436,7 +1451,7 @@ func (gs *gitSourceHandler) checkout(ctx context.Context, repo *gitRepo, g sessi
 	}
 
 	if gs.src.MTime == "commit" {
-		commitTime, err := getCommitTime(ctx, repo.GitCLI, refOrCommit)
+		commitTime, err := getCommitTime(ctx, repo.GitCLI, gs.cacheCommit)
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to get commit time for %s", urlutil.RedactCredentials(gs.src.Remote))
 		}
