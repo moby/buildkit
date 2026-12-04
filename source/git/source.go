@@ -805,7 +805,7 @@ func (gs *gitSourceHandler) remoteFetch(ctx context.Context, jobCtx solver.JobCo
 	cleanup := func() error { return gs.locker.Unlock(gs.src.Remote) }
 
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && cleanup != nil {
 			cleanup()
 		}
 	}()
@@ -832,6 +832,7 @@ func (gs *gitSourceHandler) remoteFetch(ctx context.Context, jobCtx solver.JobCo
 		}
 	}
 	repo.releasers = append(repo.releasers, cleanup)
+	cleanup = nil // released by repo.Release from now on
 
 	defer func() {
 		if retErr != nil {
