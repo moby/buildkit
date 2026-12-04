@@ -291,7 +291,14 @@ func updateDistributionSourceHandler(manager content.Manager, pushF images.Handl
 		// update distribution source to layer
 		if islayer {
 			if _, err := updateF(ctx, desc); err != nil {
-				bklog.G(ctx).Warnf("failed to update distribution source for layer %v: %v", desc.Digest, err)
+				if cerrdefs.IsNotFound(err) {
+					// The blob was pushed from a remote provider (e.g. a lazily
+					// pulled layer) and is not in the local content store, so
+					// there is no local record to label.
+					bklog.G(ctx).Debugf("skip updating distribution source for layer %v: not in content store", desc.Digest)
+				} else {
+					bklog.G(ctx).Warnf("failed to update distribution source for layer %v: %v", desc.Digest, err)
+				}
 			}
 		}
 		return children, nil
