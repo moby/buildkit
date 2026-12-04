@@ -318,6 +318,12 @@ func testGitBundleTagOffline(t *testing.T, sb integration.Sandbox) {
 	require.NoError(t, err)
 	tagSha := strings.TrimSpace(string(out))
 
+	cmd = exec.CommandContext(t.Context(), "git", "rev-parse", "v1^{}")
+	cmd.Dir = gitDir
+	out, err = cmd.Output()
+	require.NoError(t, err)
+	commitSha := strings.TrimSpace(string(out))
+
 	server := httptest.NewServer(http.FileServer(http.Dir(filepath.Clean(gitDir))))
 	defer server.Close()
 	repoURL := server.URL + "/.git"
@@ -352,6 +358,9 @@ func testGitBundleTagOffline(t *testing.T, sb integration.Sandbox) {
 	}{
 		{"tag-pin", []llb.GitOption{llb.GitChecksum(tagSha)}},
 		{"tag-pin-keepgitdir", []llb.GitOption{llb.GitChecksum(tagSha), llb.KeepGitDir()}},
+		// skip-submodules gives it a snapshot key of its own: with KeepGitDir
+		// the key is the tag object, the same as for tag-pin-keepgitdir
+		{"commit-pin-keepgitdir", []llb.GitOption{llb.GitChecksum(commitSha), llb.KeepGitDir(), llb.GitSkipSubmodules()}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

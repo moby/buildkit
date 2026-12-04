@@ -281,9 +281,13 @@ type gitSourceHandler struct {
 	src         GitIdentifier
 	cacheKey    string
 	cacheCommit string
-	sha256      bool
-	sm          *session.Manager
-	authArgs    []string
+	// cacheTagCommit is the peel the remote advertised for the tag at
+	// cacheCommit, when the cache key is based on it and the remote is not
+	// a bundle. The fetched tag must peel to it.
+	cacheTagCommit string
+	sha256         bool
+	sm             *session.Manager
+	authArgs       []string
 
 	// stagedBundleURL / stagedBundleCleanup cache the temp bundle staging
 	// across resolveBundleMetadata (CacheKey) and tryRemoteFetch (Snapshot)
@@ -735,13 +739,13 @@ func (gs *gitSourceHandler) addGitObjectsToMetadata(ctx context.Context, jobCtx 
 		return errors.Errorf("expected commit or tag object, got %s", objType)
 	}
 
-	if objType == "tag" && md.CommitChecksum == "" {
-		buf, err := repo.Run(ctx, "rev-parse", md.Checksum+"^{commit}")
+	if objType == "tag" {
+		commit, err := gs.peel(ctx, repo.GitCLI, md.Checksum+"^{commit}", md.CommitChecksum)
 		if err != nil {
 			return err
 		}
-		md.CommitChecksum = strings.TrimSpace(string(buf))
-	} else if objType == "commit" {
+		md.CommitChecksum = commit
+	} else {
 		md.CommitChecksum = ""
 	}
 
@@ -764,6 +768,7 @@ func (gs *gitSourceHandler) addGitObjectsToMetadata(ctx context.Context, jobCtx 
 }
 
 func (gs *gitSourceHandler) CacheKey(ctx context.Context, jobCtx solver.JobContext, index int) (string, string, solver.CacheOpts, bool, error) {
+	gs.cacheTagCommit = ""
 	md, err := gs.resolveMetadata(ctx, jobCtx)
 	if err != nil {
 		return "", "", nil, false, err
@@ -793,11 +798,66 @@ func (gs *gitSourceHandler) CacheKey(ctx context.Context, jobCtx solver.JobConte
 	if md.CommitChecksum != "" && !gs.src.KeepGitDir {
 		// prefer commit sha pointed by annotated tag if no git dir is kept for more matches
 		shaForCacheKey = md.CommitChecksum
+		if gs.src.Bundle == "" {
+			gs.cacheTagCommit = md.CommitChecksum
+		}
+	}
+	gs.cacheCommit = md.Checksum
+	if err := gs.checkPinnedPeel(ctx, jobCtx, md); err != nil {
+		return "", "", nil, false, err
 	}
 	cacheKey := gs.shaToCacheKey(shaForCacheKey, md.Ref)
 	gs.cacheKey = cacheKey
-	gs.cacheCommit = md.Checksum
 	return cacheKey, md.Checksum, nil, true, nil
+}
+
+// checkPinnedPeel checks a checksum pin that only the peel the remote
+// advertised for a tag has confirmed, before the pin can select a cached
+// result.
+func (gs *gitSourceHandler) checkPinnedPeel(ctx context.Context, jobCtx solver.JobContext, md *Metadata) error {
+	pin := gs.src.Checksum
+	// A bundle is staged into a local repo, so git computed its peels.
+	if pin == "" || gs.src.Bundle != "" {
+		return nil
+	}
+	pinsTag := strings.HasPrefix(md.Checksum, pin)
+	if gs.src.KeepGitDir {
+		// the cache key is the tag: check a pin on its peel
+		if pinsTag {
+			return nil
+		}
+	} else if gs.cacheTagCommit == "" || !pinsTag {
+		// the cache key is the advertised peel: check a pin on the tag
+		return nil
+	}
+	if gs.src.VerifySignature != nil {
+		// addGitObjectsToMetadata already peeled the tag locally and
+		// checked the advertised peel
+		if gs.src.KeepGitDir && !strings.HasPrefix(md.CommitChecksum, pin) {
+			return errors.Errorf("expected checksum to match %s, got %s or %s", pin, md.Checksum, md.CommitChecksum)
+		}
+		return nil
+	}
+
+	// remoteFetch checks the peel against gs.cacheTagCommit
+	repo, err := gs.remoteFetch(ctx, jobCtx)
+	if err != nil {
+		return err
+	}
+	defer repo.Release()
+	if gs.src.KeepGitDir {
+		// Peel the tag's object ID: the checksum check in remoteFetch
+		// resolves the ref name, which could name a different ref in the
+		// shared repo.
+		peeled, err := gs.peel(ctx, repo.GitCLI, md.Checksum+"^{}", "")
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(peeled, pin) {
+			return errors.Errorf("expected checksum to match %s, got %s or %s", pin, md.Checksum, peeled)
+		}
+	}
+	return nil
 }
 
 func (gs *gitSourceHandler) remoteFetch(ctx context.Context, jobCtx solver.JobContext) (_ *gitRepo, retErr error) {
@@ -838,6 +898,12 @@ func (gs *gitSourceHandler) remoteFetch(ctx context.Context, jobCtx solver.JobCo
 		}
 	}()
 
+	if gs.cacheTagCommit != "" {
+		if _, err := gs.peel(ctx, repo.GitCLI, gs.cacheCommit+"^{}", gs.cacheTagCommit); err != nil {
+			return nil, err
+		}
+	}
+
 	ref := gs.src.Ref
 	// With fetch-by-commit, the user-provided ref is not written into the
 	// bare repo, so resolve the checksum directly.
@@ -868,6 +934,22 @@ func (gs *gitSourceHandler) remoteFetch(ctx context.Context, jobCtx solver.JobCo
 	}
 
 	return repo, nil
+}
+
+// peel returns the object that rev, a fetched object with a peel suffix such
+// as ^{} or ^{commit}, resolves to. If expected is set, it is the peel the
+// remote advertised and must match: fetch verifies the fetched object, not
+// the advertised peel.
+func (gs *gitSourceHandler) peel(ctx context.Context, git *gitutil.GitCLI, rev, expected string) (string, error) {
+	buf, err := git.Run(ctx, "rev-parse", rev)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to resolve %s", rev)
+	}
+	sha := strings.TrimSpace(string(buf))
+	if expected != "" && sha != expected {
+		return "", errors.Errorf("ref %s in %s points to %s, but the remote advertised %s", gs.src.Ref, urlutil.RedactCredentials(gs.src.Remote), sha, expected)
+	}
+	return sha, nil
 }
 
 func (gs *gitSourceHandler) Snapshot(ctx context.Context, jobCtx solver.JobContext) (cache.ImmutableRef, error) {
