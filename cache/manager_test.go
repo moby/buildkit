@@ -4128,3 +4128,144 @@ func (c *chainRefChecker) Exists(_ string, blobs []digest.Digest) bool {
 	defer c.mu.Unlock()
 	return c.chain != nil && slices.Equal(c.chain, blobs)
 }
+
+type viewLeaseDeleteCounter struct {
+	leases.Manager
+	mu             sync.Mutex
+	counts         map[string]int
+	createAfterErr error
+	addResourceErr error
+	deleteErr      error
+}
+
+func (m *viewLeaseDeleteCounter) setErrors(createAfter, addResource, del error) {
+	m.mu.Lock()
+	m.createAfterErr, m.addResourceErr, m.deleteErr = createAfter, addResource, del
+	m.mu.Unlock()
+}
+
+func (m *viewLeaseDeleteCounter) Create(ctx context.Context, opts ...leases.Opt) (leases.Lease, error) {
+	l, err := m.Manager.Create(ctx, opts...)
+	if err != nil {
+		return l, err
+	}
+	m.mu.Lock()
+	afterErr := m.createAfterErr
+	m.mu.Unlock()
+	if afterErr != nil {
+		return leases.Lease{}, afterErr
+	}
+	return l, nil
+}
+
+func (m *viewLeaseDeleteCounter) AddResource(ctx context.Context, lease leases.Lease, resource leases.Resource) error {
+	m.mu.Lock()
+	err := m.addResourceErr
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return m.Manager.AddResource(ctx, lease, resource)
+}
+
+func (m *viewLeaseDeleteCounter) Delete(ctx context.Context, lease leases.Lease, opts ...leases.DeleteOpt) error {
+	m.mu.Lock()
+	m.counts[lease.ID]++
+	err := m.deleteErr
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return m.Manager.Delete(ctx, lease, opts...)
+}
+
+func (m *viewLeaseDeleteCounter) count(id string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.counts[id]
+}
+
+func TestImmutableRefReleaseViewLease(t *testing.T) {
+	t.Parallel()
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+
+	co, cleanup, err := newCacheManager(ctx, t, cmOpt{})
+	require.NoError(t, err)
+	defer cleanup()
+
+	cm := co.manager.(*cacheManager)
+	lm := &viewLeaseDeleteCounter{Manager: cm.LeaseManager, counts: map[string]int{}}
+	cm.LeaseManager = lm
+
+	mr, err := cm.New(ctx, nil, nil)
+	require.NoError(t, err)
+	ir, err := mr.Commit(ctx)
+	require.NoError(t, err)
+	require.NoError(t, ir.SetCachePolicyRetain())
+	require.NoError(t, ir.Finalize(ctx))
+	id := ir.ID()
+	viewLeaseID := id + "-view"
+	require.NoError(t, ir.Release(ctx))
+
+	getAndRelease := func() {
+		ref, err := cm.Get(ctx, id, nil, NoUpdateLastUsed)
+		require.NoError(t, err)
+		require.NoError(t, ref.Release(ctx))
+	}
+	assertNoViewLease := func() {
+		ls, err := co.lm.List(ctx)
+		require.NoError(t, err)
+		for _, l := range ls {
+			require.NotEqual(t, viewLeaseID, l.ID)
+		}
+	}
+
+	// Unmounted finalized refs should not trigger LeaseManager.Delete.
+	for range 5 {
+		getAndRelease()
+	}
+	require.Equal(t, 0, lm.count(viewLeaseID))
+
+	// Mounted refs delete the view lease once when the last ref is released.
+	ref1, err := cm.Get(ctx, id, nil, NoUpdateLastUsed)
+	require.NoError(t, err)
+	_, err = ref1.Mount(ctx, true, nil)
+	require.NoError(t, err)
+	ref2, err := cm.Get(ctx, id, nil, NoUpdateLastUsed)
+	require.NoError(t, err)
+	require.NoError(t, ref1.Release(ctx))
+	require.Equal(t, 0, lm.count(viewLeaseID))
+	require.NoError(t, ref2.Release(ctx))
+	require.Equal(t, 1, lm.count(viewLeaseID))
+	assertNoViewLease()
+	getAndRelease()
+	require.Equal(t, 1, lm.count(viewLeaseID))
+
+	// Failed mount with failed deferred Delete still retries cleanup on Release.
+	ref3, err := cm.Get(ctx, id, nil, NoUpdateLastUsed)
+	require.NoError(t, err)
+	lm.setErrors(nil, errors.New("add resource failed"), errors.New("delete failed"))
+	_, err = ref3.Mount(ctx, true, nil)
+	require.Error(t, err)
+	require.Equal(t, 2, lm.count(viewLeaseID))
+	lm.setErrors(nil, nil, nil)
+	require.NoError(t, ref3.Release(ctx))
+	require.Equal(t, 3, lm.count(viewLeaseID))
+	assertNoViewLease()
+	getAndRelease()
+	require.Equal(t, 3, lm.count(viewLeaseID))
+
+	// Create committing server-side before returning an error still cleans up on Release.
+	ref4, err := cm.Get(ctx, id, nil, NoUpdateLastUsed)
+	require.NoError(t, err)
+	lm.setErrors(context.DeadlineExceeded, nil, nil)
+	_, err = ref4.Mount(ctx, true, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, 3, lm.count(viewLeaseID))
+	lm.setErrors(nil, nil, nil)
+	require.NoError(t, ref4.Release(ctx))
+	require.Equal(t, 4, lm.count(viewLeaseID))
+	assertNoViewLease()
+	getAndRelease()
+	require.Equal(t, 4, lm.count(viewLeaseID))
+}
