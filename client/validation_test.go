@@ -7,8 +7,12 @@ import (
 	"testing"
 
 	"github.com/moby/buildkit/client/llb"
+	"github.com/moby/buildkit/client/llb/sourceresolver"
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
 	"github.com/moby/buildkit/frontend/gateway/client"
+	gatewayapi "github.com/moby/buildkit/frontend/gateway/pb"
+	"github.com/moby/buildkit/identity"
+	"github.com/moby/buildkit/solver/pb"
 	sppb "github.com/moby/buildkit/sourcepolicy/pb"
 	"github.com/moby/buildkit/util/iohelper"
 	"github.com/moby/buildkit/util/testutil/integration"
@@ -313,6 +317,32 @@ func testValidateSourcePolicy(t *testing.T, sb integration.Sandbox) {
 
 			viaFrontend = true
 			_, err = c.Build(ctx, SolveOpt{}, "", b, nil)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.exp)
+
+			_, err = c.Build(ctx, SolveOpt{}, "", func(ctx context.Context, c client.Client) (*client.Result, error) {
+				_, err := c.ResolveSourceMetadata(ctx, &pb.SourceOp{
+					Identifier: "docker-image://docker.io/library/alpine:latest",
+				}, sourceresolver.Opt{
+					SourcePolicies: []*sppb.Policy{tc.value},
+					ImageOpt:       &sourceresolver.ResolveImageOpt{},
+				})
+				return nil, err
+			}, nil)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.exp)
+
+			ref := identity.NewID()
+			_, err = c.Build(ctx, SolveOpt{Ref: ref}, "", func(ctx context.Context, _ client.Client) (*client.Result, error) {
+				// call the RPC directly; the gateway client routes
+				// ResolveImageConfig through ResolveSourceMeta
+				_, err := c.GatewayClientForBuild(ref).ResolveImageConfig(ctx, &gatewayapi.ResolveImageConfigRequest{
+					Ref:            "docker.io/library/alpine:latest",
+					ResolverType:   int32(sourceresolver.ResolverTypeRegistry),
+					SourcePolicies: []*sppb.Policy{tc.value},
+				})
+				return nil, err
+			}, nil)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.exp)
 		})
