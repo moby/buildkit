@@ -6,6 +6,7 @@ import (
 
 	"github.com/moby/buildkit/solver/pb"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func TestValidateDiffNilInputs(t *testing.T) {
@@ -108,6 +109,31 @@ func TestValidateMergeInputCount(t *testing.T) {
 		Inputs: []*pb.Input{{}, {}},
 		Op: &pb.Op_Merge{Merge: &pb.MergeOp{
 			Inputs: []*pb.MergeInput{{Input: 0}, {Input: 1}},
+		}},
+	}))
+}
+
+func TestValidateBuildNilInput(t *testing.T) {
+	// A key-only map entry decodes to a nil map value.
+	var entry []byte
+	entry = protowire.AppendTag(entry, 1, protowire.BytesType)
+	entry = protowire.AppendString(entry, pb.LLBDefinitionInput)
+	var dt []byte
+	dt = protowire.AppendTag(dt, 2, protowire.BytesType)
+	dt = protowire.AppendBytes(dt, entry)
+
+	var op pb.BuildOp
+	require.NoError(t, op.UnmarshalVT(dt))
+	require.Contains(t, op.Inputs, pb.LLBDefinitionInput)
+	require.Nil(t, op.Inputs[pb.LLBDefinitionInput])
+
+	require.ErrorContains(t, Validate(&pb.Op{
+		Op: &pb.Op_Build{Build: &op},
+	}), "invalid build op with nil input")
+
+	require.NoError(t, Validate(&pb.Op{
+		Op: &pb.Op_Build{Build: &pb.BuildOp{
+			Inputs: map[string]*pb.BuildInput{pb.LLBDefinitionInput: {Input: 0}},
 		}},
 	}))
 }

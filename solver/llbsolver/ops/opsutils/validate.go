@@ -56,6 +56,11 @@ func Validate(op *pb.Op) error {
 		if op.Build == nil {
 			return errors.New("invalid nil build op")
 		}
+		for k, inp := range op.Build.Inputs {
+			if inp == nil {
+				return errors.Errorf("invalid build op with nil input %q", k)
+			}
+		}
 	case *pb.Op_Merge:
 		if op.Merge == nil {
 			return errors.New("invalid nil merge op")
