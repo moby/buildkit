@@ -9,10 +9,12 @@ import (
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	"github.com/moby/buildkit/frontend/gateway/container"
 	gatewaypb "github.com/moby/buildkit/frontend/gateway/pb"
+	"github.com/moby/buildkit/solver"
 	spb "github.com/moby/buildkit/solver/pb"
 	"github.com/moby/buildkit/util/grpcerrors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func TestCheckSourceIsAllowed(t *testing.T) {
@@ -57,6 +59,69 @@ func TestReturnRequiresResult(t *testing.T) {
 	_, err := (&llbBridgeForwarder{}).Return(t.Context(), &gatewaypb.ReturnRequest{})
 	require.Equal(t, codes.InvalidArgument, grpcerrors.Code(err))
 	require.ErrorContains(t, err, "result is required")
+}
+
+func TestReturnNilMapValues(t *testing.T) {
+	// keyOnlyEntry encodes a map field entry with no value, which decodes to a
+	// nil map value.
+	keyOnlyEntry := func(field protowire.Number, key string) []byte {
+		var entry []byte
+		entry = protowire.AppendTag(entry, 1, protowire.BytesType)
+		entry = protowire.AppendString(entry, key)
+		var dt []byte
+		dt = protowire.AppendTag(dt, field, protowire.BytesType)
+		return protowire.AppendBytes(dt, entry)
+	}
+	message := func(field protowire.Number, body []byte) []byte {
+		dt := protowire.AppendTag(nil, field, protowire.BytesType)
+		return protowire.AppendBytes(dt, body)
+	}
+
+	tests := []struct {
+		name   string
+		result []byte
+		err    string
+	}{
+		{
+			name:   "ref",
+			result: message(4, keyOnlyEntry(1, "k")),
+			err:    "invalid nil ref",
+		},
+		{
+			name:   "attestations",
+			result: keyOnlyEntry(12, "k"),
+			err:    "invalid nil attestations",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var req gatewaypb.ReturnRequest
+			require.NoError(t, req.UnmarshalVT(message(1, tt.result)))
+
+			_, err := (&llbBridgeForwarder{}).Return(t.Context(), &req)
+			require.Equal(t, codes.InvalidArgument, grpcerrors.Code(err))
+			require.ErrorContains(t, err, tt.err)
+		})
+	}
+}
+
+// TestReturnNilMapValueKeepsRefs ensures a rejected Return does not clone any
+// refs, as clones held by the discarded result would never be released.
+func TestReturnNilMapValueKeepsRefs(t *testing.T) {
+	ref, _ := solver.SplitResultProxy(nil)
+	lbf := &llbBridgeForwarder{refs: map[string]solver.ResultProxy{"a": ref}}
+
+	_, err := lbf.Return(t.Context(), &gatewaypb.ReturnRequest{
+		Result: &gatewaypb.Result{
+			Result: &gatewaypb.Result_Refs{Refs: &gatewaypb.RefMap{
+				Refs: map[string]*gatewaypb.Ref{"r": {Id: "a"}},
+			}},
+			Attestations: map[string]*gatewaypb.Attestations{"k": nil},
+		},
+	})
+	require.Equal(t, codes.InvalidArgument, grpcerrors.Code(err))
+	require.ErrorContains(t, err, "invalid nil attestations")
+	require.Same(t, ref, lbf.refs["a"])
 }
 
 func TestNewContainerValidatesMounts(t *testing.T) {
