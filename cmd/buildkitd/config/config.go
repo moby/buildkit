@@ -206,6 +206,10 @@ type OCIConfig struct {
 
 	// MaxParallelism is the maximum number of parallel build steps that can be run at the same time.
 	MaxParallelism int `toml:"max-parallelism"`
+
+	// CacheMountLocations is the list of absolute host directories that cache
+	// mounts are allowed to use as their backing store.
+	CacheMountLocations []string `toml:"cacheMountLocations"`
 }
 
 type ContainerdConfig struct {
@@ -234,6 +238,10 @@ type ContainerdConfig struct {
 
 	// HyperVIsolation enables Hyper-V isolation for Windows containers.
 	HyperVIsolation bool `toml:"hypervIsolation"`
+
+	// CacheMountLocations is the list of absolute host directories that cache
+	// mounts are allowed to use as their backing store.
+	CacheMountLocations []string `toml:"cacheMountLocations"`
 }
 
 type ContainerdRuntime struct {

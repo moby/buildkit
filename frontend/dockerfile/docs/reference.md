@@ -914,6 +914,7 @@ and package managers.
 | `mode`                             | File mode for new cache directory in octal. Default `0755`.                                                                                                                                                                                                                |
 | `uid`                              | User ID for new cache directory. Default `0`.                                                                                                                                                                                                                              |
 | `gid`                              | Group ID for new cache directory. Default `0`.                                                                                                                                                                                                                             |
+| `location`                         | Absolute host directory to use as the backing store for the cache. Must be allow-listed by the daemon and requires `sharing=shared`. If unset, the builder's snapshotter storage is used.                                                                                   |
 
 Contents of the cache directories persists between builder invocations without
 invalidating the instruction cache. Cache mounts should only be used for better

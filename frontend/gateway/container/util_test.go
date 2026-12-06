@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/moby/buildkit/solver/llbsolver/mounts"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,6 +30,6 @@ func TestIsPathEscapesRootError(t *testing.T) {
 }
 
 func TestNewContainerRequiresRootMount(t *testing.T) {
-	_, err := NewContainer(t.Context(), nil, nil, nil, nil, NewContainerRequest{})
+	_, err := NewContainer(t.Context(), nil, nil, nil, nil, NewContainerRequest{}, mounts.CacheMountOpt{})
 	require.ErrorContains(t, err, "root mount is required")
 }

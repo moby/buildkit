@@ -3,6 +3,8 @@ package mounts
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -23,12 +25,21 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-func NewMountManager(name string, cm cache.Manager, sm *session.Manager) *MountManager {
+// CacheMountOpt configures cache mounts for a MountManager.
+type CacheMountOpt struct {
+	// AllowedLocations is the list of absolute host directories that cache
+	// mounts are allowed to use as their backing store. An empty list disallows
+	// all locations.
+	AllowedLocations []string
+}
+
+func NewMountManager(name string, cm cache.Manager, sm *session.Manager, cacheMountOpt CacheMountOpt) *MountManager {
 	return &MountManager{
-		cm:          cm,
-		sm:          sm,
-		cacheMounts: map[string]*cacheRefShare{},
-		managerName: name,
+		cm:            cm,
+		sm:            sm,
+		cacheMounts:   map[string]*cacheRefShare{},
+		managerName:   name,
+		cacheMountOpt: cacheMountOpt,
 	}
 }
 
@@ -38,6 +49,7 @@ type MountManager struct {
 	cacheMountsMu sync.Mutex
 	cacheMounts   map[string]*cacheRefShare
 	managerName   string
+	cacheMountOpt CacheMountOpt
 }
 
 func (mm *MountManager) getRefCacheDir(ctx context.Context, ref cache.ImmutableRef, id string, m *pb.Mount, sharing pb.CacheSharingOpt, s session.Group) (mref cache.MutableRef, err error) {
@@ -248,11 +260,82 @@ func (sm *secretMountInstance) IdentityMapping() *user.IdentityMapping {
 	return sm.idmap
 }
 
-func (mm *MountManager) MountableCache(ctx context.Context, m *pb.Mount, ref cache.ImmutableRef, g session.Group) (cache.MutableRef, error) {
+func (mm *MountManager) MountableCache(ctx context.Context, m *pb.Mount, ref cache.ImmutableRef, g session.Group) (cache.Mountable, error) {
 	if m.CacheOpt == nil {
 		return nil, errors.Errorf("missing cache mount options")
 	}
+	if m.CacheOpt.Location != "" {
+		return mm.cacheMountByLocation(m)
+	}
 	return mm.getRefCacheDir(ctx, ref, m.CacheOpt.ID, m, m.CacheOpt.Sharing, g)
+}
+
+// cacheMountByLocation returns a bind-mount backend for a cache mount whose
+// backing store is an allow-listed host directory.
+func (mm *MountManager) cacheMountByLocation(m *pb.Mount) (cache.Mountable, error) {
+	location := m.CacheOpt.Location
+	if !filepath.IsAbs(location) {
+		return nil, errors.Errorf("cache mount location %q must be an absolute path", location)
+	}
+	if m.CacheOpt.Sharing != pb.CacheSharingOpt_SHARED {
+		return nil, errors.Errorf("cache mount location %q requires shared cache sharing", location)
+	}
+	location = filepath.Clean(location)
+	if !mm.cacheMountOpt.locationAllowed(location) {
+		return nil, errors.Errorf("cache mount location %q is not allowed by the daemon", location)
+	}
+	if err := os.MkdirAll(location, 0o700); err != nil {
+		return nil, errors.Wrapf(err, "failed to create cache mount location %q", location)
+	}
+	return &cacheDirMountable{location: location, idmap: mm.cm.IdentityMapping()}, nil
+}
+
+func (o CacheMountOpt) locationAllowed(location string) bool {
+	for _, allowed := range o.AllowedLocations {
+		allowed = filepath.Clean(allowed)
+		if !filepath.IsAbs(allowed) {
+			continue
+		}
+		rel, err := filepath.Rel(allowed, location)
+		if err != nil {
+			continue
+		}
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return true
+		}
+	}
+	return false
+}
+
+type cacheDirMountable struct {
+	location string
+	idmap    *user.IdentityMapping
+}
+
+func (m *cacheDirMountable) Mount(ctx context.Context, readonly bool, g session.Group) (snapshot.Mountable, error) {
+	return &cacheDirMount{location: m.location, readonly: readonly, idmap: m.idmap}, nil
+}
+
+type cacheDirMount struct {
+	location string
+	readonly bool
+	idmap    *user.IdentityMapping
+}
+
+func (m *cacheDirMount) Mount() ([]mount.Mount, func() error, error) {
+	opt := []string{"rbind"}
+	if m.readonly {
+		opt = append(opt, "ro")
+	}
+	return []mount.Mount{{
+		Type:    "bind",
+		Source:  m.location,
+		Options: opt,
+	}}, func() error { return nil }, nil
+}
+
+func (m *cacheDirMount) IdentityMapping() *user.IdentityMapping {
+	return m.idmap
 }
 
 func (mm *MountManager) MountableTmpFS(m *pb.Mount) cache.Mountable {

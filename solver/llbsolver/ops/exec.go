@@ -57,14 +57,14 @@ type ExecOp struct {
 
 var _ solver.Op = &ExecOp{}
 
-func NewExecOp(v solver.Vertex, op *pb.Op_Exec, platform *pb.Platform, cm cache.Manager, parallelism *semaphore.Weighted, sm *session.Manager, exec executor.Executor, w worker.Worker, linuxResources *pb.LinuxResources, proxyNetwork bool) (*ExecOp, error) {
+func NewExecOp(v solver.Vertex, op *pb.Op_Exec, platform *pb.Platform, cm cache.Manager, parallelism *semaphore.Weighted, sm *session.Manager, exec executor.Executor, w worker.Worker, linuxResources *pb.LinuxResources, proxyNetwork bool, cacheMountOpt mounts.CacheMountOpt) (*ExecOp, error) {
 	if err := opsutils.Validate(&pb.Op{Op: op}); err != nil {
 		return nil, err
 	}
 	name := fmt.Sprintf("exec %s", strings.Join(op.Exec.Meta.Args, " "))
 	return &ExecOp{
 		op:             op.Exec,
-		mm:             mounts.NewMountManager(name, cm, sm),
+		mm:             mounts.NewMountManager(name, cm, sm, cacheMountOpt),
 		cm:             cm,
 		sm:             sm,
 		exec:           exec,
@@ -125,6 +125,9 @@ func (e *ExecOp) CacheMap(ctx context.Context, jobCtx solver.JobContext, index i
 		m.Selector = ""
 
 		if checkShouldClearCacheOpts(m) {
+			// Location is intentionally preserved: it selects the physical
+			// backing store, so ops with different locations must not share a
+			// cache key.
 			m.CacheOpt.ID = ""
 			m.CacheOpt.Sharing = 0
 		}

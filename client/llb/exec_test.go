@@ -174,6 +174,75 @@ func TestExecOpMarshalConsistency(t *testing.T) {
 	}
 }
 
+func TestCacheMountLocationMarshal(t *testing.T) {
+	t.Parallel()
+
+	st := Image("foo").Run(Shlex("args"),
+		AddMount("/cache", Scratch(),
+			AsPersistentCacheDir("my-cache", CacheMountShared),
+			CacheLocation("/var/lib/buildkit/cache"),
+		),
+	).Root()
+
+	def, err := st.Marshal(t.Context())
+	require.NoError(t, err)
+
+	var found bool
+	for _, m := range findExecOp(t, def).exec.Mounts {
+		if m.CacheOpt == nil {
+			continue
+		}
+		require.Equal(t, pb.MountType_CACHE, m.MountType)
+		require.Equal(t, "my-cache", m.CacheOpt.ID)
+		require.Equal(t, "/var/lib/buildkit/cache", m.CacheOpt.Location)
+		found = true
+	}
+	require.True(t, found, "cache mount not found")
+}
+
+func TestCacheMountWithoutLocationMarshal(t *testing.T) {
+	t.Parallel()
+
+	st := Image("foo").Run(Shlex("args"),
+		AddMount("/cache", Scratch(), AsPersistentCacheDir("my-cache", CacheMountShared)),
+	).Root()
+
+	def, err := st.Marshal(t.Context())
+	require.NoError(t, err)
+
+	var found bool
+	for _, m := range findExecOp(t, def).exec.Mounts {
+		if m.CacheOpt == nil {
+			continue
+		}
+		require.Empty(t, m.CacheOpt.Location)
+		found = true
+	}
+	require.True(t, found, "cache mount not found")
+}
+
+func TestCacheMountLocationChangesDigest(t *testing.T) {
+	t.Parallel()
+
+	mkState := func(location string) State {
+		opts := []MountOption{AsPersistentCacheDir("my-cache", CacheMountShared)}
+		if location != "" {
+			opts = append(opts, CacheLocation(location))
+		}
+		return Image("foo").Run(Shlex("args"), AddMount("/cache", Scratch(), opts...)).Root()
+	}
+
+	defA, err := mkState("/var/lib/buildkit/cache-a").Marshal(t.Context())
+	require.NoError(t, err)
+	defB, err := mkState("/var/lib/buildkit/cache-b").Marshal(t.Context())
+	require.NoError(t, err)
+	defNone, err := mkState("").Marshal(t.Context())
+	require.NoError(t, err)
+
+	require.NotEqual(t, defA.Def, defB.Def, "different locations should produce different definitions")
+	require.NotEqual(t, defA.Def, defNone.Def, "location vs no location should produce different definitions")
+}
+
 var windowsPlatform = Platform(ocispecs.Platform{OS: "windows", Architecture: "amd64"})
 
 // TestSSHWindowsDuplicateTargetError verifies that on Windows two SSH mounts

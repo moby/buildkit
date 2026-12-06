@@ -55,7 +55,7 @@ type Mount struct {
 	WorkerRef *worker.WorkerRef
 }
 
-func NewContainer(ctx context.Context, cm cache.Manager, exec executor.Executor, sm *session.Manager, g session.Group, req NewContainerRequest) (client.Container, error) {
+func NewContainer(ctx context.Context, cm cache.Manager, exec executor.Executor, sm *session.Manager, g session.Group, req NewContainerRequest, cacheMountOpt mounts.CacheMountOpt) (client.Container, error) {
 	hasRoot := false
 	for i, m := range req.Mounts {
 		if m.Mount == nil {
@@ -107,7 +107,7 @@ func NewContainer(ctx context.Context, cm cache.Manager, exec executor.Executor,
 	}
 
 	name := fmt.Sprintf("container %s", req.ContainerID)
-	mm := mounts.NewMountManager(name, cm, sm)
+	mm := mounts.NewMountManager(name, cm, sm, cacheMountOpt)
 	p, err := PrepareMounts(ctx, mm, cm, g, "", mnts, refs, func(m *opspb.Mount, ref cache.ImmutableRef) (cache.MutableRef, error) {
 		if m.Input != int64(opspb.Empty) {
 			cm = refs[m.Input].Worker.CacheManager()
@@ -243,16 +243,21 @@ func PrepareMounts(ctx context.Context, mm *mounts.MountManager, cm cache.Manage
 			}
 
 		case opspb.MountType_CACHE:
-			active, err := mm.MountableCache(ctx, m, ref, g)
+			cacheMountable, err := mm.MountableCache(ctx, m, ref, g)
 			if err != nil {
 				return p, err
 			}
-			mountable = active
-			p.Actives = append(p.Actives, MountMutableRef{
-				MountIndex: i,
-				Ref:        active,
-				NoCommit:   true,
-			})
+			mountable = cacheMountable
+			// Snapshotter-backed cache mounts are mutable refs that must be
+			// released after the exec. Location-backed cache mounts are plain
+			// bind mounts and have no ref to track.
+			if active, ok := cacheMountable.(cache.MutableRef); ok {
+				p.Actives = append(p.Actives, MountMutableRef{
+					MountIndex: i,
+					Ref:        active,
+					NoCommit:   true,
+				})
+			}
 			if m.Output != int64(opspb.SkipOutput) && ref != nil {
 				p.OutputRefs = append(p.OutputRefs, MountRef{
 					MountIndex: i,

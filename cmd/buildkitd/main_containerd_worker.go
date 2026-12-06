@@ -371,6 +371,7 @@ func containerdWorkerInitializer(c *cli.Command, common workerInitializerOpt) ([
 	if err != nil {
 		return nil, err
 	}
+	opt.CacheMountLocations = cfg.CacheMountLocations
 	opt.GCPolicy = getGCPolicy(cfg.GCConfig, common.config.Root)
 	opt.BuildkitVersion = getBuildkitVersion()
 	opt.RegistryHosts = resolverFunc(common.config)

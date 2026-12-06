@@ -117,6 +117,15 @@ func dispatchRunMounts(d *dispatchState, c *instructions.RunCommand, sources []*
 				mount.CacheID = path.Clean(mount.Target)
 			}
 			mountOpts = append(mountOpts, llb.AsPersistentCacheDir(opt.cacheIDNamespace+"/"+mount.CacheID, sharing))
+			if mount.CacheLocation != "" {
+				if opt.llbCaps == nil {
+					return nil, errors.New("cache mount location requires a newer BuildKit daemon")
+				}
+				if err := opt.llbCaps.Supports(pb.CapExecMountCacheLocation); err != nil {
+					return nil, errors.Wrap(err, "cache mount location requires a newer BuildKit daemon")
+				}
+				mountOpts = append(mountOpts, llb.CacheLocation(mount.CacheLocation))
+			}
 		}
 		target := mount.Target
 		if !system.IsAbsolutePath(filepath.Clean(mount.Target)) {

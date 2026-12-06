@@ -51,9 +51,11 @@ type Worker interface {
 	LeaseManager() *leaseutil.Manager
 	GarbageCollect(context.Context) error
 	CDIManager() *cdidevices.Manager
+	CacheMountLocations() []string
 }
 
 type Infos interface {
 	DefaultCacheManager() (cache.Manager, error)
+	DefaultCacheMountLocations() ([]string, error)
 	WorkerInfos() []client.WorkerInfo
 }

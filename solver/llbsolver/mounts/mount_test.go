@@ -376,3 +376,177 @@ func TestCacheMountSharedRefsDeadlock(t *testing.T) {
 		require.FailNow(t, "deadlock on releasing while getting new ref")
 	}
 }
+
+func pathExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func TestCacheMountLocationAllowList(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	allowed := filepath.Join(root, "allowed")
+	opt := CacheMountOpt{AllowedLocations: []string{allowed}}
+
+	require.True(t, opt.locationAllowed(allowed))
+	require.True(t, opt.locationAllowed(filepath.Join(allowed, "sub")))
+	require.True(t, opt.locationAllowed(filepath.Join(allowed, "a", "b")))
+	require.False(t, opt.locationAllowed(filepath.Join(root, "other")))
+	require.False(t, opt.locationAllowed(filepath.Join(root, "allowed-other")))
+	require.False(t, opt.locationAllowed(root))
+	require.False(t, CacheMountOpt{}.locationAllowed(allowed))
+}
+
+func TestCacheMountLocationValidation(t *testing.T) {
+	t.Parallel()
+
+	allowed := t.TempDir()
+
+	for _, tc := range []struct {
+		name    string
+		opt     CacheMountOpt
+		loc     string
+		sharing pb.CacheSharingOpt
+		err     string
+	}{
+		{
+			name:    "relative location",
+			opt:     CacheMountOpt{AllowedLocations: []string{allowed}},
+			loc:     "relative/path",
+			sharing: pb.CacheSharingOpt_SHARED,
+			err:     "must be an absolute path",
+		},
+		{
+			name:    "not allow-listed",
+			opt:     CacheMountOpt{AllowedLocations: []string{allowed}},
+			loc:     filepath.Join(t.TempDir(), "other"),
+			sharing: pb.CacheSharingOpt_SHARED,
+			err:     "is not allowed by the daemon",
+		},
+		{
+			name:    "empty allow-list",
+			opt:     CacheMountOpt{},
+			loc:     filepath.Join(allowed, "cache"),
+			sharing: pb.CacheSharingOpt_SHARED,
+			err:     "is not allowed by the daemon",
+		},
+		{
+			name:    "private sharing",
+			opt:     CacheMountOpt{AllowedLocations: []string{allowed}},
+			loc:     filepath.Join(allowed, "cache"),
+			sharing: pb.CacheSharingOpt_PRIVATE,
+			err:     "requires shared cache sharing",
+		},
+		{
+			name:    "locked sharing",
+			opt:     CacheMountOpt{AllowedLocations: []string{allowed}},
+			loc:     filepath.Join(allowed, "cache"),
+			sharing: pb.CacheSharingOpt_LOCKED,
+			err:     "requires shared cache sharing",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mm := &MountManager{cacheMountOpt: tc.opt}
+			m := &pb.Mount{
+				Dest:      "/cache",
+				MountType: pb.MountType_CACHE,
+				CacheOpt:  &pb.CacheOpt{ID: "id", Location: tc.loc, Sharing: tc.sharing},
+			}
+			_, err := mm.MountableCache(t.Context(), m, nil, nil)
+			require.ErrorContains(t, err, tc.err)
+			require.False(t, pathExists(tc.loc), "invalid location must not be created")
+		})
+	}
+}
+
+func TestCacheMountLocationAllowed(t *testing.T) {
+	t.Parallel()
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+
+	tmpdir := t.TempDir()
+	snapshotter, err := native.NewSnapshotter(filepath.Join(tmpdir, "snapshots"))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, snapshotter.Close())
+	})
+
+	co, err := newCacheManager(ctx, t, cmOpt{
+		snapshotter:     snapshotter,
+		snapshotterName: "native",
+	})
+	require.NoError(t, err)
+
+	allowed := filepath.Join(tmpdir, "allowed")
+	location := filepath.Join(allowed, "cache")
+	mm := NewMountManager("test", co.manager, nil, CacheMountOpt{AllowedLocations: []string{allowed}})
+
+	m := &pb.Mount{
+		Dest:      "/cache",
+		MountType: pb.MountType_CACHE,
+		CacheOpt:  &pb.CacheOpt{ID: "id", Location: location, Sharing: pb.CacheSharingOpt_SHARED},
+	}
+	mountable, err := mm.MountableCache(ctx, m, nil, nil)
+	require.NoError(t, err)
+	require.IsType(t, &cacheDirMountable{}, mountable)
+
+	st, err := os.Stat(location)
+	require.NoError(t, err)
+	require.True(t, st.IsDir())
+
+	for _, readonly := range []bool{false, true} {
+		snapMount, err := mountable.Mount(ctx, readonly, nil)
+		require.NoError(t, err)
+		require.IsType(t, &cacheDirMount{}, snapMount)
+
+		ms, release, err := snapMount.Mount()
+		require.NoError(t, err)
+		require.Len(t, ms, 1)
+		require.Equal(t, "bind", ms[0].Type)
+		require.Equal(t, location, ms[0].Source)
+		require.Contains(t, ms[0].Options, "rbind")
+		if readonly {
+			require.Contains(t, ms[0].Options, "ro")
+		} else {
+			require.NotContains(t, ms[0].Options, "ro")
+		}
+		require.NoError(t, release())
+	}
+}
+
+func TestCacheMountWithoutLocationUsesSnapshotter(t *testing.T) {
+	t.Parallel()
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+
+	tmpdir := t.TempDir()
+	snapshotter, err := native.NewSnapshotter(filepath.Join(tmpdir, "snapshots"))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, snapshotter.Close())
+	})
+
+	co, err := newCacheManager(ctx, t, cmOpt{
+		snapshotter:     snapshotter,
+		snapshotterName: "native",
+	})
+	require.NoError(t, err)
+
+	mm := NewMountManager("test", co.manager, nil, CacheMountOpt{AllowedLocations: []string{filepath.Join(tmpdir, "allowed")}})
+	m := &pb.Mount{
+		Dest:      "/cache",
+		MountType: pb.MountType_CACHE,
+		CacheOpt:  &pb.CacheOpt{ID: "someid", Sharing: pb.CacheSharingOpt_SHARED},
+	}
+
+	mountable, err := mm.MountableCache(ctx, m, nil, nil)
+	require.NoError(t, err)
+	_, isBind := mountable.(*cacheDirMountable)
+	require.False(t, isBind, "cache mount without a location should not use a bind backend")
+
+	mref, ok := mountable.(cache.MutableRef)
+	require.True(t, ok, "snapshotter-backed cache mount should return a mutable ref")
+	require.NotEmpty(t, mref.ID())
+	require.NoError(t, mref.Release(ctx))
+}

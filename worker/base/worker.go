@@ -95,6 +95,7 @@ type WorkerOpt struct {
 	ResourceMonitor      *resources.Monitor
 	CDIManager           *cdidevices.Manager
 	UseCommonSnapshotIDs bool
+	CacheMountLocations  []string
 }
 
 // Worker is a local worker instance with dedicated snapshotter, cache, and so on.
@@ -291,6 +292,10 @@ func (w *Worker) CDIManager() *cdidevices.Manager {
 	return w.WorkerOpt.CDIManager
 }
 
+func (w *Worker) CacheMountLocations() []string {
+	return w.WorkerOpt.CacheMountLocations
+}
+
 func (w *Worker) ID() string {
 	return w.WorkerOpt.ID
 }
@@ -429,7 +434,7 @@ func (w *Worker) ResolveOp(v solver.Vertex, s frontend.FrontendLLBBridge, sm *se
 					exec = &proxyPolicyExecutor{Executor: exec, getProxyPolicy: proxyOpt.Policy}
 				}
 			}
-			return ops.NewExecOp(v, op, baseOp.Platform, w.CacheMgr, w.ParallelismSem, sm, exec, w, linuxResources, proxyNetwork)
+			return ops.NewExecOp(v, op, baseOp.Platform, w.CacheMgr, w.ParallelismSem, sm, exec, w, linuxResources, proxyNetwork, mounts.CacheMountOpt{AllowedLocations: w.WorkerOpt.CacheMountLocations})
 		case *pb.Op_File:
 			return ops.NewFileOp(v, op, w.CacheMgr, w.ParallelismSem, w)
 		case *pb.Op_Build:

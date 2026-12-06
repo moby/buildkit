@@ -129,6 +129,10 @@ provenanceEnvDir = "/etc/buildkit/provenance.d"
   apparmor-profile = ""
   # limit the number of parallel build steps that can run at the same time
   max-parallelism = 4
+  # cacheMountLocations is a list of absolute host directories that
+  # `RUN --mount=type=cache,location=...` is allowed to use as its backing
+  # store. When unset, all requested locations are rejected.
+  # cacheMountLocations = [ "/var/lib/buildkit-cache" ]
   # maintain a pool of reusable CNI network namespaces to amortize the overhead
   # of allocating and releasing the namespaces
   cniPoolSize = 16
@@ -182,6 +186,10 @@ provenanceEnvDir = "/etc/buildkit/provenance.d"
   minFreeSpace = "20GB"
   # limit the number of parallel build steps that can run at the same time
   max-parallelism = 4
+  # cacheMountLocations is a list of absolute host directories that
+  # `RUN --mount=type=cache,location=...` is allowed to use as its backing
+  # store. When unset, all requested locations are rejected.
+  # cacheMountLocations = [ "/var/lib/buildkit-cache" ]
   # maintain a pool of reusable CNI network namespaces to amortize the overhead
   # of allocating and releasing the namespaces
   cniPoolSize = 16

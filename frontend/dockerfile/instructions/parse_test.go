@@ -309,6 +309,52 @@ func TestRunCmdFlagsUsed(t *testing.T) {
 	require.Equal(t, []string{"mount"}, c.(*RunCommand).FlagsUsed)
 }
 
+func TestRunMountCacheLocation(t *testing.T) {
+	ast, err := parser.Parse(strings.NewReader("RUN --mount=type=cache,target=/root/.cache,location=/var/lib/buildkit/cache echo hello"))
+	require.NoError(t, err)
+
+	c, err := ParseInstruction(ast.AST.Children[0])
+	require.NoError(t, err)
+	run, ok := c.(*RunCommand)
+	require.True(t, ok)
+	require.NoError(t, run.Expand(noopExpander))
+
+	ms := GetMounts(run)
+	require.Len(t, ms, 1)
+	require.Equal(t, MountTypeCache, ms[0].Type)
+	require.Equal(t, "/var/lib/buildkit/cache", ms[0].CacheLocation)
+}
+
+func TestRunMountLocationNotAllowedForNonCache(t *testing.T) {
+	ast, err := parser.Parse(strings.NewReader("RUN --mount=type=bind,target=/foo,location=/var/lib/buildkit/cache echo hello"))
+	require.NoError(t, err)
+
+	c, err := ParseInstruction(ast.AST.Children[0])
+	require.NoError(t, err)
+	err = c.(*RunCommand).Expand(noopExpander)
+	require.ErrorContains(t, err, "invalid cache location set for bind mount")
+}
+
+func TestRunMountLocationChangesCacheMount(t *testing.T) {
+	ast, err := parser.Parse(strings.NewReader("RUN --mount=type=cache,location=/var/lib/buildkit/cache,target=/root/.cache echo hello"))
+	require.NoError(t, err)
+
+	c, err := ParseInstruction(ast.AST.Children[0])
+	require.NoError(t, err)
+	run, ok := c.(*RunCommand)
+	require.True(t, ok)
+	require.NoError(t, run.Expand(noopExpander))
+
+	ms := GetMounts(run)
+	require.Len(t, ms, 1)
+	require.Equal(t, MountTypeCache, ms[0].Type)
+	require.Equal(t, "/var/lib/buildkit/cache", ms[0].CacheLocation)
+}
+
+func noopExpander(word string) (string, error) {
+	return word, nil
+}
+
 func BenchmarkParseBuildStageName(b *testing.B) {
 	b.ReportAllocs()
 	stageNames := []string{"STAGE_NAME", "StageName", "St4g3N4m3"}

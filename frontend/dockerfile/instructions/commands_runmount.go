@@ -121,7 +121,9 @@ type Mount struct {
 	SizeLimit    int64
 	CacheID      string
 	CacheSharing ShareMode
-	Required     bool
+	// CacheLocation optionally sets the host directory backing a cache mount.
+	CacheLocation string
+	Required      bool
 	// Env optionally specifies the name of the environment variable for a secret.
 	// A pointer to an empty value uses the default
 	Env  *string
@@ -237,6 +239,8 @@ func parseMount(val string, expander SingleWordExpander) (*Mount, error) {
 				return nil, suggest.WrapError(errors.Errorf("unsupported sharing value %q", value), value, allShareModes(), true)
 			}
 			m.CacheSharing = v
+		case "location":
+			m.CacheLocation = value
 		case "mode":
 			mode, err := strconv.ParseUint(value, 8, 32)
 			if err != nil {
@@ -259,7 +263,7 @@ func parseMount(val string, expander SingleWordExpander) (*Mount, error) {
 			m.Env = &value
 		default:
 			allKeys := []string{
-				"type", "from", "source", "target", "readonly", "id", "sharing", "required", "size", "mode", "uid", "gid", "src", "dst", "destination", "ro", "rw", "readwrite", "env",
+				"type", "from", "source", "target", "readonly", "id", "sharing", "location", "required", "size", "mode", "uid", "gid", "src", "dst", "destination", "ro", "rw", "readwrite", "env",
 			}
 			return nil, suggest.WrapError(errors.Errorf("unexpected key '%s' in '%s'", key, field), key, allKeys, true)
 		}
@@ -304,6 +308,10 @@ func parseMount(val string, expander SingleWordExpander) (*Mount, error) {
 
 	if m.CacheSharing != "" && m.Type != MountTypeCache {
 		return nil, errors.Errorf("invalid cache sharing set for %v mount", m.Type)
+	}
+
+	if m.CacheLocation != "" && m.Type != MountTypeCache {
+		return nil, errors.Errorf("invalid cache location set for %v mount", m.Type)
 	}
 
 	return m, nil

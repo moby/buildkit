@@ -135,6 +135,24 @@ func TestExecOpCacheMap(t *testing.T) {
 			op2:    newExecOp(withNewMount("/foo", withCache(&pb.CacheOpt{ID: "someOtherID", Sharing: 1}))),
 			xMatch: true,
 		},
+		{
+			name:   "cache mounts with the same location should match",
+			op1:    newExecOp(withNewMount("/foo", withCache(&pb.CacheOpt{ID: "someID", Location: "/a"}))),
+			op2:    newExecOp(withNewMount("/foo", withCache(&pb.CacheOpt{ID: "someID", Location: "/a"}))),
+			xMatch: true,
+		},
+		{
+			name:   "cache mounts with different locations should not match",
+			op1:    newExecOp(withNewMount("/foo", withCache(&pb.CacheOpt{ID: "someID", Location: "/a"}))),
+			op2:    newExecOp(withNewMount("/foo", withCache(&pb.CacheOpt{ID: "someID", Location: "/b"}))),
+			xMatch: false,
+		},
+		{
+			name:   "cache mount with a location should not match one without",
+			op1:    newExecOp(withNewMount("/foo", withCache(&pb.CacheOpt{ID: "someID"}))),
+			op2:    newExecOp(withNewMount("/foo", withCache(&pb.CacheOpt{ID: "someID", Location: "/a"}))),
+			xMatch: false,
+		},
 	}
 
 	ctx := t.Context()

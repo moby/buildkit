@@ -70,6 +70,7 @@ const (
 	CapExecMountBindReadWriteNoOutput    apicaps.CapID = "exec.mount.bind.readwrite-nooutput"
 	CapExecMountCache                    apicaps.CapID = "exec.mount.cache"
 	CapExecMountCacheSharing             apicaps.CapID = "exec.mount.cache.sharing"
+	CapExecMountCacheLocation            apicaps.CapID = "exec.mount.cache.location"
 	CapExecMountSelector                 apicaps.CapID = "exec.mount.selector"
 	CapExecMountTmpfs                    apicaps.CapID = "exec.mount.tmpfs"
 	CapExecMountTmpfsSize                apicaps.CapID = "exec.mount.tmpfs.size"
@@ -432,6 +433,12 @@ func init() {
 
 	Caps.Init(apicaps.Cap{
 		ID:      CapExecMountCacheSharing,
+		Enabled: true,
+		Status:  apicaps.CapStatusExperimental,
+	})
+
+	Caps.Init(apicaps.Cap{
+		ID:      CapExecMountCacheLocation,
 		Enabled: true,
 		Status:  apicaps.CapStatusExperimental,
 	})

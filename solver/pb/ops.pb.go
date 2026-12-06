@@ -1225,7 +1225,11 @@ type CacheOpt struct {
 	// ID is an optional namespace for the mount
 	ID string `protobuf:"bytes,1,opt,name=ID,proto3" json:"ID,omitempty"`
 	// Sharing is the sharing mode for the mount
-	Sharing       CacheSharingOpt `protobuf:"varint,2,opt,name=sharing,proto3,enum=pb.CacheSharingOpt" json:"sharing,omitempty"`
+	Sharing CacheSharingOpt `protobuf:"varint,2,opt,name=sharing,proto3,enum=pb.CacheSharingOpt" json:"sharing,omitempty"`
+	// Location is an optional absolute host directory used as the backing store
+	// for the mount instead of the snapshotter cache. It must be allow-listed
+	// by the daemon.
+	Location      string `protobuf:"bytes,3,opt,name=location,proto3" json:"location,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1272,6 +1276,13 @@ func (x *CacheOpt) GetSharing() CacheSharingOpt {
 		return x.Sharing
 	}
 	return CacheSharingOpt_SHARED
+}
+
+func (x *CacheOpt) GetLocation() string {
+	if x != nil {
+		return x.Location
+	}
+	return ""
 }
 
 // SecretOpt defines options describing secret mounts
@@ -3648,10 +3659,11 @@ const file_github_com_moby_buildkit_solver_pb_ops_proto_rawDesc = "" +
 	"\bresultID\x18\x17 \x01(\tR\bresultID\x129\n" +
 	"\fcontentCache\x18\x18 \x01(\x0e2\x15.pb.MountContentCacheR\fcontentCache\"\x1e\n" +
 	"\bTmpfsOpt\x12\x12\n" +
-	"\x04size\x18\x01 \x01(\x03R\x04size\"I\n" +
+	"\x04size\x18\x01 \x01(\x03R\x04size\"e\n" +
 	"\bCacheOpt\x12\x0e\n" +
 	"\x02ID\x18\x01 \x01(\tR\x02ID\x12-\n" +
-	"\asharing\x18\x02 \x01(\x0e2\x13.pb.CacheSharingOptR\asharing\"o\n" +
+	"\asharing\x18\x02 \x01(\x0e2\x13.pb.CacheSharingOptR\asharing\x12\x1a\n" +
+	"\blocation\x18\x03 \x01(\tR\blocation\"o\n" +
 	"\tSecretOpt\x12\x0e\n" +
 	"\x02ID\x18\x01 \x01(\tR\x02ID\x12\x10\n" +
 	"\x03uid\x18\x02 \x01(\rR\x03uid\x12\x10\n" +

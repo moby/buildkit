@@ -150,6 +150,10 @@ message CacheOpt {
 	string ID = 1;
 	// Sharing is the sharing mode for the mount
 	CacheSharingOpt sharing = 2;
+	// Location is an optional absolute host directory used as the backing store
+	// for the mount instead of the snapshotter cache. It must be allow-listed
+	// by the daemon.
+	string location = 3;
 }
 
 // CacheSharingOpt defines different sharing modes for cache mount

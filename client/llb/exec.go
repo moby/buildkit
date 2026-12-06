@@ -41,17 +41,18 @@ func NewExecOp(base State, proxyEnv *ProxyEnv, readOnly bool, c Constraints) *Ex
 }
 
 type mount struct {
-	target       string
-	readonly     bool
-	source       Output
-	output       Output
-	selector     string
-	cacheID      string
-	tmpfs        bool
-	tmpfsOpt     TmpfsInfo
-	cacheSharing CacheMountSharingMode
-	noOutput     bool
-	contentCache MountContentCache
+	target        string
+	readonly      bool
+	source        Output
+	output        Output
+	selector      string
+	cacheID       string
+	cacheLocation string
+	tmpfs         bool
+	tmpfsOpt      TmpfsInfo
+	cacheSharing  CacheMountSharingMode
+	noOutput      bool
+	contentCache  MountContentCache
 }
 
 type ExecOp struct {
@@ -368,6 +369,9 @@ func (e *ExecOp) Marshal(ctx context.Context, c *Constraints) (digest.Digest, []
 		if m.cacheID != "" {
 			addCap(&e.constraints, pb.CapExecMountCache)
 			addCap(&e.constraints, pb.CapExecMountCacheSharing)
+			if m.cacheLocation != "" {
+				addCap(&e.constraints, pb.CapExecMountCacheLocation)
+			}
 		} else if m.tmpfs {
 			addCap(&e.constraints, pb.CapExecMountTmpfs)
 			if m.tmpfsOpt.Size > 0 {
@@ -465,7 +469,8 @@ func (e *ExecOp) Marshal(ctx context.Context, c *Constraints) (digest.Digest, []
 		if m.cacheID != "" {
 			pm.MountType = pb.MountType_CACHE
 			pm.CacheOpt = &pb.CacheOpt{
-				ID: m.cacheID,
+				ID:       m.cacheID,
+				Location: m.cacheLocation,
 			}
 			switch m.cacheSharing {
 			case CacheMountShared:
@@ -629,6 +634,14 @@ func AsPersistentCacheDir(id string, sharing CacheMountSharingMode) MountOption 
 	return func(m *mount) {
 		m.cacheID = id
 		m.cacheSharing = sharing
+	}
+}
+
+// CacheLocation sets the absolute host directory used as the backing store for
+// a cache mount. The location must be allow-listed by the daemon.
+func CacheLocation(loc string) MountOption {
+	return func(m *mount) {
+		m.cacheLocation = loc
 	}
 }
 

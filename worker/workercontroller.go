@@ -102,6 +102,14 @@ func (c *infosController) DefaultCacheManager() (cache.Manager, error) {
 	return w.CacheManager(), nil
 }
 
+func (c *infosController) DefaultCacheMountLocations() ([]string, error) {
+	w, err := c.c.GetDefault()
+	if err != nil {
+		return nil, err
+	}
+	return w.CacheMountLocations(), nil
+}
+
 func (c *infosController) WorkerInfos() []client.WorkerInfo {
 	return c.c.WorkerInfos()
 }
