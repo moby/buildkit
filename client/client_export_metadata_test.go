@@ -632,6 +632,87 @@ func testExportAnnotations(t *testing.T, sb integration.Sandbox) {
 	}
 }
 
+func testExportAnnotationsSinglePlatform(t *testing.T, sb integration.Sandbox) {
+	workers.CheckFeatureCompat(t, sb, workers.FeatureOCIExporter)
+	c, err := New(sb.Context(), sb.Address())
+	require.NoError(t, err)
+	defer c.Close()
+
+	p := platforms.MustParse("linux/amd64")
+	frontend := func(ctx context.Context, c gateway.Client) (*gateway.Result, error) {
+		res := gateway.NewResult()
+		st := integration.UnixOrWindows(llb.Scratch(), llb.Image("nanoserver")).File(
+			llb.Mkfile("platform", 0600, []byte(platforms.Format(p))),
+		)
+		def, err := st.Marshal(ctx)
+		if err != nil {
+			return nil, err
+		}
+		r, err := c.Solve(ctx, gateway.SolveRequest{Definition: def.ToPB()})
+		if err != nil {
+			return nil, err
+		}
+		ref, err := r.SingleRef()
+		if err != nil {
+			return nil, err
+		}
+		res.SetRef(ref)
+
+		dt, err := json.Marshal(&exptypes.Platforms{
+			Platforms: []exptypes.Platform{{ID: platforms.Format(p), Platform: p}},
+		})
+		if err != nil {
+			return nil, err
+		}
+		res.AddMeta(exptypes.ExporterPlatformsKey, dt)
+
+		res.AddMeta(exptypes.AnnotationManifestKey(nil, "gm"), []byte("generic manifest"))
+		res.AddMeta(exptypes.AnnotationManifestDescriptorKey(nil, "gmd"), []byte("generic manifest descriptor"))
+		res.AddMeta(exptypes.AnnotationManifestKey(&p, "m"), []byte("amd64 manifest"))
+		res.AddMeta(exptypes.AnnotationManifestDescriptorKey(&p, "md"), []byte("amd64 manifest descriptor"))
+		return res, nil
+	}
+
+	out := filepath.Join(t.TempDir(), "out.tar")
+	outW, err := os.Create(out)
+	require.NoError(t, err)
+	_, err = c.Build(sb.Context(), SolveOpt{
+		Exports: []ExportEntry{{
+			Type:   ExporterOCI,
+			Output: fixedWriteCloser(outW),
+			Attrs: map[string]string{
+				"annotation-manifest.gmo":                         "generic manifest opt",
+				"annotation-manifest-descriptor.gmdo":             "generic manifest descriptor opt",
+				"annotation-manifest[linux/amd64].mo":             "amd64 manifest opt",
+				"annotation-manifest-descriptor[linux/amd64].mdo": "amd64 manifest descriptor opt",
+			},
+		}},
+	}, "", frontend, nil)
+	require.NoError(t, err)
+
+	dt, err := os.ReadFile(out)
+	require.NoError(t, err)
+	m, err := testutil.ReadTarToMap(dt, false)
+	require.NoError(t, err)
+
+	var layout ocispecs.Index
+	require.NoError(t, json.Unmarshal(m[ocispecs.ImageIndexFile].Data, &layout))
+	require.Len(t, layout.Manifests, 1)
+
+	desc := layout.Manifests[0]
+	require.Equal(t, "generic manifest descriptor", desc.Annotations["gmd"])
+	require.Equal(t, "generic manifest descriptor opt", desc.Annotations["gmdo"])
+	require.Equal(t, "amd64 manifest descriptor", desc.Annotations["md"])
+	require.Equal(t, "amd64 manifest descriptor opt", desc.Annotations["mdo"])
+
+	var mfst ocispecs.Manifest
+	require.NoError(t, json.Unmarshal(m[ocispecs.ImageBlobsDir+"/sha256/"+desc.Digest.Hex()].Data, &mfst))
+	require.Equal(t, "generic manifest", mfst.Annotations["gm"])
+	require.Equal(t, "generic manifest opt", mfst.Annotations["gmo"])
+	require.Equal(t, "amd64 manifest", mfst.Annotations["m"])
+	require.Equal(t, "amd64 manifest opt", mfst.Annotations["mo"])
+}
+
 func testExportAnnotationsMediaTypes(t *testing.T, sb integration.Sandbox) {
 	workers.CheckFeatureCompat(t, sb, workers.FeatureDirectPush)
 	c, err := New(sb.Context(), sb.Address())

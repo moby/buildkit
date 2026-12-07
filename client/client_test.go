@@ -119,6 +119,7 @@ var allTests = []func(t *testing.T, sb integration.Sandbox){
 	testAttestationEmptyBundle,
 	testAttestationDefaultSubject,
 	testExportAnnotations,
+	testExportAnnotationsSinglePlatform,
 	testExportAnnotationsMediaTypes,
 	testExportAttestationsDefaultOCIArtifact,
 	testExportAttestationsImageManifest,
