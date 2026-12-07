@@ -36,6 +36,9 @@ func (j *Job) Status(ctx context.Context, ch chan *client.SolveStatus) error {
 		for _, p := range p {
 			switch v := p.Sys.(type) {
 			case client.Vertex:
+				if name, ok := j.progressNames.Load(v.Digest); ok {
+					v.Name = name
+				}
 				ss.Vertexes = append(ss.Vertexes, vs.append(v)...)
 
 			case progress.Status:

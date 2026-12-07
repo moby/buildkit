@@ -53,7 +53,7 @@ Dockerfile
 
 	destDir := t.TempDir()
 
-	_, err = f.Solve(sb.Context(), c, client.SolveOpt{
+	requireContextProgress(t, sb, f, c, client.SolveOpt{
 		Exports: []client.ExportEntry{
 			{
 				Type:      client.ExporterLocal,
@@ -64,8 +64,7 @@ Dockerfile
 			dockerui.DefaultLocalNameDockerfile: dir,
 			dockerui.DefaultLocalNameContext:    dir,
 		},
-	}, nil)
-	require.NoError(t, err)
+	}, "[internal] load build context using .dockerignore")
 
 	dt, err := os.ReadFile(filepath.Join(destDir, "foo"))
 	require.NoError(t, err)
@@ -90,6 +89,14 @@ Dockerfile
 	dt, err = os.ReadFile(filepath.Join(destDir, "bay"))
 	require.NoError(t, err)
 	require.Equal(t, "bay-contents", string(dt))
+
+	dir = integration.Tmpdir(t, fstest.CreateFile("Dockerfile", dockerfile, 0600))
+	requireContextProgress(t, sb, f, c, client.SolveOpt{
+		LocalMounts: map[string]fsutil.FS{
+			dockerui.DefaultLocalNameDockerfile: dir,
+			dockerui.DefaultLocalNameContext:    dir,
+		},
+	}, "[internal] load build context")
 }
 
 func testDockerignoreInvalid(t *testing.T, sb integration.Sandbox) {
@@ -177,6 +184,7 @@ foo
 		fstest.CreateFile("Dockerfile.dockerignore", ignore, 0600),
 		fstest.CreateFile("Dockerfile2", dockerfile2, 0600),
 		fstest.CreateFile("Dockerfile2.dockerignore", ignore2, 0600),
+		fstest.CreateFile(".dockerignore", []byte("foo\nbar\n"), 0600),
 		fstest.CreateFile("foo", []byte("contents0"), 0600),
 		fstest.CreateFile("bar", []byte("contents0"), 0600),
 	)
@@ -193,7 +201,7 @@ foo
 	}, nil)
 	require.NoError(t, err)
 
-	_, err = f.Solve(sb.Context(), c, client.SolveOpt{
+	requireContextProgress(t, sb, f, c, client.SolveOpt{
 		FrontendAttrs: map[string]string{
 			"filename": "Dockerfile2",
 		},
@@ -201,6 +209,23 @@ foo
 			dockerui.DefaultLocalNameDockerfile: dir,
 			dockerui.DefaultLocalNameContext:    dir,
 		},
-	}, nil)
+	}, "[internal] load build context using Dockerfile2.dockerignore")
+}
+
+func requireContextProgress(t *testing.T, sb integration.Sandbox, f frontend, c *client.Client, opt client.SolveOpt, expected string) {
+	t.Helper()
+	statusCh := make(chan *client.SolveStatus)
+	namesCh := make(chan []string, 1)
+	go func() {
+		var names []string
+		for status := range statusCh {
+			for _, vertex := range status.Vertexes {
+				names = append(names, vertex.Name)
+			}
+		}
+		namesCh <- names
+	}()
+	_, err := f.Solve(sb.Context(), c, opt, statusCh)
 	require.NoError(t, err)
+	require.Contains(t, <-namesCh, expected)
 }
