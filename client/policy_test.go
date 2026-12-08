@@ -1105,8 +1105,23 @@ func testSourcePolicySignedCommit(t *testing.T, sb integration.Sandbox) {
 	}
 	err = runInDirEnv(gitDir, withSign("user1", "gpg"), gitCommands...)
 	require.NoError(t, err)
+	// forgeTag appends unsigned text and a copy of the signature block to a
+	// signed tag object, so that git treats the original signature and the
+	// appended text as part of the tag message.
+	forgeTag := func(tag, marker string) string {
+		return fmt.Sprintf(`git cat-file tag %[1]s > t && { cat t; echo INJECTED; sed -n '/^%[2]s$/,$p' t; } | git hash-object -t tag -w --stdin > id && git update-ref refs/tags/%[1]s $(cat id) && rm t id`, tag, marker)
+	}
+	gitCommands = []string{
+		"git tag -s -a v2.1-forged -m v2.1",
+		forgeTag("v2.1-forged", "-----BEGIN PGP SIGNATURE-----"),
+		`git tag -s -a v2.1-marker -m "$(printf 'v2.1\n-----BEGIN PGP SIGNATURE-----\nquoted')"`,
+	}
+	err = runInDirEnv(gitDir, withSign("user1", "gpg"), gitCommands...)
+	require.NoError(t, err)
 	gitCommands = []string{
 		"git tag -s -a v2.0 -m v2.0-tag",
+		"git tag -s -a v2.0-forged -m v2.0-tag",
+		forgeTag("v2.0-forged", "-----BEGIN SSH SIGNATURE-----"),
 		"git update-server-info",
 	}
 	err = runInDirEnv(gitDir, withSign("user2", "ssh"), gitCommands...)
@@ -1130,7 +1145,49 @@ func testSourcePolicySignedCommit(t *testing.T, sb integration.Sandbox) {
 
 	gitURL := "git://" + strings.TrimPrefix(server.URL, "http://") + "/.git"
 
+	signedTagPolicy := func(tag string, pubKey []byte) *sourcepolicypb.Policy {
+		return &sourcepolicypb.Policy{
+			Rules: []*sourcepolicypb.Rule{
+				{
+					Action: sourcepolicypb.PolicyAction_CONVERT,
+					Selector: &sourcepolicypb.Selector{
+						Identifier: gitURL + "#" + tag,
+					},
+					Updates: &sourcepolicypb.Update{
+						Identifier: gitURL + "#" + tag,
+						Attrs: map[string]string{
+							"git.sig.pubkey":           string(pubKey),
+							"git.sig.requiresignedtag": "true",
+						},
+					},
+				},
+			},
+		}
+	}
+	gitTag := func(tag string) func() llb.State {
+		return func() llb.State {
+			return llb.Git(server.URL+"/.git", "", llb.GitRef(tag))
+		}
+	}
+
 	tests := []testCase{
+		{
+			name:        "gpg signed tag with appended message",
+			srcPol:      signedTagPolicy("v2.1-forged", pubKeyUser1gpg),
+			state:       gitTag("v2.1-forged"),
+			expectedErr: "invalid signature",
+		},
+		{
+			name:        "ssh signed tag with appended message",
+			srcPol:      signedTagPolicy("v2.0-forged", pubKeyUser2ssh),
+			state:       gitTag("v2.0-forged"),
+			expectedErr: "signature did not verify",
+		},
+		{
+			name:   "gpg signed tag with signature marker in message",
+			srcPol: signedTagPolicy("v2.1-marker", pubKeyUser1gpg),
+			state:  gitTag("v2.1-marker"),
+		},
 		{
 			name: "unsigned commit fails",
 			srcPol: &sourcepolicypb.Policy{
