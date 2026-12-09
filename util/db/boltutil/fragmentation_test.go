@@ -58,7 +58,7 @@ func TestFragmentationStats(t *testing.T) {
 				var expected int64
 				for _, name := range []string{"nested", "sibling"} {
 					stats := b.Bucket([]byte(name)).Stats()
-					contribution := int64(stats.LeafAlloc - stats.LeafInuse - pageSize)
+					contribution := int64((stats.LeafAlloc - stats.LeafInuse) / pageSize * pageSize)
 					require.Positive(t, contribution)
 					expected += contribution
 				}
@@ -71,6 +71,52 @@ func TestFragmentationStats(t *testing.T) {
 				return nil
 			}))
 		})
+	}
+}
+
+func TestFragmentationSmallBuckets(t *testing.T) {
+	const pageSize = 4096
+	dir := t.TempDir()
+	d, err := Open(filepath.Join(dir, "source.db"), 0600, &bolt.Options{PageSize: pageSize})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, d.Close()) })
+	names := []string{"a", "b", "c"}
+	require.NoError(t, d.Update(func(tx *bolt.Tx) error {
+		for _, name := range names {
+			b, err := tx.CreateBucket([]byte(name))
+			require.NoError(t, err)
+			for i := range 16 {
+				require.NoError(t, b.Put([]byte(fmt.Sprintf("%04d", i)), make([]byte, 244)))
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, d.Update(func(tx *bolt.Tx) error {
+		for _, name := range names {
+			b := tx.Bucket([]byte(name))
+			for _, i := range []int{0, 7, 8, 15} {
+				require.NoError(t, b.Delete([]byte(fmt.Sprintf("%04d", i))))
+			}
+		}
+		return nil
+	}))
+	got, err := d.inspectFragmentation(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, len(names)*pageSize, got)
+
+	dst, err := bolt.Open(filepath.Join(dir, "compact.db"), 0600, &bolt.Options{PageSize: pageSize})
+	require.NoError(t, err)
+	defer dst.Close()
+	require.NoError(t, bolt.Compact(dst, d.bdb, 0))
+	for _, name := range names {
+		for i, db := range []*bolt.DB{d.bdb, dst} {
+			require.NoError(t, db.View(func(tx *bolt.Tx) error {
+				stats := tx.Bucket([]byte(name)).Stats()
+				require.Equal(t, 12, stats.KeyN)
+				require.Equal(t, 2-i, stats.LeafPageN)
+				return nil
+			}))
+		}
 	}
 }
 

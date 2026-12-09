@@ -143,8 +143,8 @@ func fragmentedBytes(ctx context.Context, r io.ReaderAt, pageSize, size int64, r
 			}
 		}
 		if len(pages) == 0 {
-			// Reserve one partially filled page from this bucket's own slack.
-			reclaimable += max(slack-pageSize, 0)
+			// Only whole pages can be reclaimed within a bucket.
+			reclaimable += slack / pageSize * pageSize
 		}
 	}
 	if err := context.Cause(ctx); err != nil {
