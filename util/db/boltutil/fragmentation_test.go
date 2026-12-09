@@ -16,7 +16,7 @@ import (
 )
 
 func TestFragmentationStats(t *testing.T) {
-	for _, pageSize := range []int{4096, 16384, 65536} {
+	for _, pageSize := range []int{4096, 16384, 65536, 131072} {
 		t.Run(fmt.Sprint(pageSize), func(t *testing.T) {
 			d, err := Open(filepath.Join(t.TempDir(), "test.db"), 0600, &bolt.Options{PageSize: pageSize})
 			require.NoError(t, err)
@@ -120,8 +120,76 @@ func TestFragmentationSmallBuckets(t *testing.T) {
 	}
 }
 
-func TestFragmentationCancellation(t *testing.T) {
+func TestFragmentationInlineBucketReads(t *testing.T) {
 	d := openTestDB(t, filepath.Join(t.TempDir(), "test.db"))
+	require.NoError(t, d.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucket([]byte("records"))
+		require.NoError(t, err)
+		for i := range 2000 {
+			_, err := b.CreateBucket(testKey(i))
+			require.NoError(t, err)
+		}
+		return nil
+	}))
+	require.NoError(t, d.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("records"))
+		stats := b.Stats()
+		require.Equal(t, 2000, stats.InlineBucketN)
+		f, err := os.Open(d.path)
+		require.NoError(t, err)
+		defer f.Close()
+		r := &fragmentationCancelReader{ReaderAt: f}
+		_, err = fragmentedBytes(t.Context(), r, int64(d.pageSize), tx.Size(), []uint64{uint64(b.Root())})
+		require.NoError(t, err)
+		require.Equal(t, stats.BranchPageN+stats.LeafPageN, r.reads)
+		return nil
+	}))
+}
+
+func TestFragmentationCrossPageBucketHeader(t *testing.T) {
+	const pageSize = 4096
+	data := make([]byte, 5*pageSize)
+	order := binary.NativeEndian
+	p := data[2*pageSize:]
+	order.PutUint64(p, 2)
+	order.PutUint16(p[8:], 2)
+	order.PutUint16(p[10:], 1)
+	order.PutUint32(p[12:], 1) // Overflow leaf with a bucket header spanning both pages.
+	order.PutUint32(p[16:], 1)
+	order.PutUint32(p[20:], 16)
+	order.PutUint32(p[24:], pageSize-32-8)
+	order.PutUint32(p[28:], 16)
+	order.PutUint64(p[pageSize-8:], 4)
+	child := data[4*pageSize:]
+	order.PutUint64(child, 4)
+	order.PutUint16(child[8:], 2)
+	r := &fragmentationCancelReader{ReaderAt: bytes.NewReader(data)}
+	got, err := fragmentedBytes(t.Context(), r, pageSize, int64(len(data)), []uint64{2})
+	require.NoError(t, err)
+	require.Zero(t, got)
+	require.Equal(t, 3, r.reads)
+}
+
+func TestFragmentationPartialReadWindow(t *testing.T) {
+	const pageSize = 96 << 10
+	data := make([]byte, 3*pageSize)
+	p := data[2*pageSize:]
+	order := binary.NativeEndian
+	order.PutUint64(p, 2)
+	order.PutUint16(p[8:], 2)
+	order.PutUint16(p[10:], 1)
+	order.PutUint32(p[16:], 1)
+	order.PutUint32(p[20:], 16)
+	order.PutUint32(p[24:], pageSize-48)
+	order.PutUint32(p[28:], 16)
+	_, err := fragmentedBytes(t.Context(), bytes.NewReader(data), pageSize, int64(len(data)), []uint64{2})
+	require.NoError(t, err)
+}
+
+func TestFragmentationCancellation(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "test.db"), 0600, &bolt.Options{PageSize: 4096})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, d.Close()) })
 	fillTestDB(t, d, 100)
 	require.NoError(t, d.View(func(tx *bolt.Tx) error {
 		f, err := os.Open(d.path)

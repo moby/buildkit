@@ -36,7 +36,7 @@ func (d *DB) inspectFragmentation(ctx context.Context) (int64, error) {
 	return reclaimable, err
 }
 
-// bbolt's Stats cannot be canceled. Read only the page and element headers needed
+// bbolt's Stats cannot be canceled. Inspect the page and element headers needed
 // for leaf occupancy and child references, checking cancellation between reads.
 // The native-endian layout is defined in bbolt v1.5.0:
 // https://github.com/etcd-io/bbolt/blob/e7a8b2dd498494a3766ba24dd94d3509e5588485/internal/common/page.go
@@ -53,12 +53,28 @@ func fragmentedBytes(ctx context.Context, r io.ReaderAt, pageSize, size int64, r
 	var elements []byte
 	var pages []uint64
 	var allocated, slack, reclaimable int64
+	// Bound read-ahead for databases configured with unusually large pages.
+	windowSize := min(pageSize, 64<<10)
+	window := make([]byte, windowSize)
+	var windowOffset int64 = -1
 	read := func(buf []byte, offset int64) error {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		_, err := r.ReadAt(buf, offset)
-		return errors.WithStack(err)
+		within := offset % windowSize
+		if int64(len(buf)) > windowSize-within {
+			_, err := r.ReadAt(buf, offset)
+			return errors.WithStack(err)
+		}
+		base := offset - within
+		if windowOffset != base {
+			if _, err := r.ReadAt(window[:min(windowSize, size-base)], base); err != nil {
+				return errors.WithStack(err)
+			}
+			windowOffset = base
+		}
+		copy(buf, window[within:])
+		return nil
 	}
 	for len(roots) > 0 || len(pages) > 0 {
 		if len(pages) == 0 {
