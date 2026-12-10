@@ -261,7 +261,7 @@ func main() {
 	app.Flags = append(app.Flags, serviceFlags()...)
 
 	var closers []func(ctx context.Context) error
-	app.Action = func(_ context.Context, c *cli.Command) error {
+	app.Action = func(_ context.Context, c *cli.Command) (retErr error) {
 		// TODO: On Windows this always returns -1. The actual "are you admin" check is very Windows-specific.
 		// See https://github.com/golang/go/issues/28804#issuecomment-505326268 for the "short" version.
 		if os.Geteuid() > 0 {
@@ -422,7 +422,11 @@ func main() {
 		if err != nil {
 			return err
 		}
-		defer controller.Close()
+		defer func() {
+			if err := controller.Close(); err != nil {
+				retErr = stderrors.Join(retErr, errors.Wrap(err, "closing controller"))
+			}
+		}()
 
 		healthv1.RegisterHealthServer(server, health.NewServer())
 		controller.Register(server)
@@ -450,27 +454,7 @@ func main() {
 			bklog.L.Fatal(err)
 		}
 
-		errCh := make(chan error, 1)
-		if err := serveGRPC(server, listeners, errCh); err != nil {
-			return err
-		}
-
-		select {
-		case serverErr := <-errCh:
-			err = serverErr
-			cancel(err)
-		case <-ctx.Done():
-			err = context.Cause(ctx)
-		}
-
-		bklog.G(ctx).Infof("stopping server")
-		if os.Getenv("NOTIFY_SOCKET") != "" {
-			notified, notifyErr := sddaemon.SdNotify(false, sddaemon.SdNotifyStopping)
-			bklog.G(ctx).Debugf("SdNotifyStopping notified=%v, err=%v", notified, notifyErr)
-		}
-		server.GracefulStop()
-
-		return err
+		return serveGRPC(ctx, cancel, server, listeners)
 	}
 
 	app.After = func(_ context.Context, _ *cli.Command) (err error) {
@@ -529,25 +513,54 @@ func newGRPCListeners(cfg config.GRPCConfig) ([]net.Listener, error) {
 	return listeners, nil
 }
 
-func serveGRPC(server *grpc.Server, listeners []net.Listener, errCh chan error) error {
+func serveGRPC(ctx context.Context, cancel context.CancelCauseFunc, server *grpc.Server, listeners []net.Listener) error {
 	if os.Getenv("NOTIFY_SOCKET") != "" {
 		notified, notifyErr := sddaemon.SdNotify(false, sddaemon.SdNotifyReady)
 		bklog.L.Debugf("SdNotifyReady notified=%v, err=%v", notified, notifyErr)
 	}
-	eg, _ := errgroup.WithContext(context.Background())
+	var eg errgroup.Group
 	for _, l := range listeners {
-		func(l net.Listener) {
-			eg.Go(func() error {
-				defer l.Close()
-				bklog.L.Infof("running server on %s", l.Addr())
-				return server.Serve(l)
-			})
-		}(l)
+		eg.Go(func() error {
+			bklog.L.Infof("running server on %s", l.Addr())
+			err := server.Serve(l)
+			// Shutdown can start before this goroutine enters Serve.
+			if stderrors.Is(err, grpc.ErrServerStopped) {
+				return nil
+			}
+			return err
+		})
 	}
+
+	var serveErr error
+	done := make(chan struct{})
 	go func() {
-		errCh <- eg.Wait()
+		serveErr = eg.Wait()
+		close(done)
 	}()
-	return nil
+
+	var shutdownErr error
+	select {
+	case <-done:
+		cancel(serveErr)
+	case <-ctx.Done():
+		shutdownErr = context.Cause(ctx)
+		if stderrors.Is(shutdownErr, appcontext.ErrTerminated) {
+			shutdownErr = nil
+		}
+	}
+
+	bklog.G(ctx).Info("stopping server")
+	if os.Getenv("NOTIFY_SOCKET") != "" {
+		notified, notifyErr := sddaemon.SdNotify(false, sddaemon.SdNotifyStopping)
+		bklog.G(ctx).Debugf("SdNotifyStopping notified=%v, err=%v", notified, notifyErr)
+	}
+	server.GracefulStop()
+	// Serve may have failed on one listener before the others stopped.
+	<-done
+	if serveErr != nil {
+		return serveErr
+	}
+	return shutdownErr
 }
 
 func defaultConfigPath() string {
