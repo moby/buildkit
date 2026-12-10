@@ -25,6 +25,7 @@ env:
   GO_VERSION: "1.27"
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_TAG: "moby/buildkit:latest"
+  # renovate: datasource=github-releases depName=docker/scout-cli
   SCOUT_VERSION: "1.20.2"
   IMAGE_NAME: "docker/dockerfile-upstream"
 
@@ -137,7 +138,7 @@ jobs:
       contents: read # same as global permission
       id-token: write # for signing attestations, cache entries and logging in to Docker Hub with GitHub OIDC
     with:
-      runner: ubuntu-26.04
+      runner: ubuntu-26.04 # renovate: datasource=github-runners
       buildkit-proxy-network: true
       target: frontend-image-cross
       cache: true
@@ -235,8 +236,7 @@ jobs:
     runs-on: ubuntu-26.04
     if: startsWith(github.ref, 'refs/tags/dockerfile')
     permissions:
-      # required to create GitHub release
-      contents: write
+      contents: write # required to create GitHub release
     needs:
       - prepare
       - test

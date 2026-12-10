@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile-upstream:master
 
-FROM mvdan/shfmt:v3.1.2-alpine AS shfmt
+# renovate: datasource=docker depName=mvdan/shfmt versioning=docker
+ARG SHFMT_VERSION=v3.1.2-alpine
+
+FROM mvdan/shfmt:${SHFMT_VERSION} AS shfmt
 WORKDIR /src
 ARG SHFMT_FLAGS="-i 2 -ci"
 

@@ -82,7 +82,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022]
+        os:
+          - windows-2022 # renovate: datasource=github-runners
         worker:
           - containerd
         pkg:
@@ -107,7 +108,7 @@ jobs:
           - ./frontend/dockerfile#11-12
           - ./frontend/dockerfile#12-12
         include:
-          - os: windows-2022
+          - os: windows-2022 # renovate: datasource=github-runners
             worker: containerd
             pkg: ./...
             skip-integration-tests: 1
@@ -283,13 +284,15 @@ jobs:
 
   sandbox-build:
     if: ${{ github.repository == 'moby/buildkit' }}
-    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - linux/amd64
-          - linux/arm64
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-26.04 # renovate: datasource=github-runners
+          - platform: linux/arm64
+            runner: ubuntu-26.04-arm # renovate: datasource=github-runners
     steps:
       -
         name: Set up Docker Buildx

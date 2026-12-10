@@ -54,9 +54,9 @@ jobs:
             const privateRepo = core.getBooleanInput('private-repo');
             matrix.forEach(job => {
               if (job.platforms && job.platforms.startsWith('linux/arm') && !privateRepo) {
-                job.runner = 'ubuntu-26.04-arm';
+                job.runner = 'ubuntu-26.04-arm'; // renovate: datasource=github-runners
               } else {
-                job.runner = 'ubuntu-26.04';
+                job.runner = 'ubuntu-26.04'; // renovate: datasource=github-runners
               }
             });
             core.info(JSON.stringify(matrix, null, 2));
