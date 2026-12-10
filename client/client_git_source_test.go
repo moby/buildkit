@@ -288,6 +288,104 @@ func testGitBundleRoundTrip(t *testing.T, sb integration.Sandbox) {
 	checkAllReleasable(t, c, sb, false)
 }
 
+// testGitBundleTagOffline checks that bundle builds of an annotated tag fetch
+// from the bundle, not the origin, also when the shared repo for the origin
+// already has the pinned objects.
+func testGitBundleTagOffline(t *testing.T, sb integration.Sandbox) {
+	workers.CheckFeatureCompat(t, sb, workers.FeatureOCILayout)
+	integration.SkipOnPlatform(t, "windows")
+	ctx := sb.Context()
+	c, err := New(ctx, sb.Address())
+	require.NoError(t, err)
+	defer c.Close()
+
+	gitDir := t.TempDir()
+	err = runInDir(gitDir,
+		"git init -b master",
+		"git config --local user.email test@example.com",
+		"git config --local user.name test",
+		"echo hello > file.txt",
+		"git add file.txt",
+		"git commit -m initial",
+		"git tag -a v1 -m v1",
+		"git update-server-info",
+	)
+	require.NoError(t, err)
+
+	cmd := exec.CommandContext(t.Context(), "git", "rev-parse", "v1")
+	cmd.Dir = gitDir
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	tagSha := strings.TrimSpace(string(out))
+
+	cmd = exec.CommandContext(t.Context(), "git", "rev-parse", "v1^{}")
+	cmd.Dir = gitDir
+	out, err = cmd.Output()
+	require.NoError(t, err)
+	commitSha := strings.TrimSpace(string(out))
+
+	server := httptest.NewServer(http.FileServer(http.Dir(filepath.Clean(gitDir))))
+	defer server.Close()
+	repoURL := server.URL + "/.git"
+
+	// Export a bundle of the tag. This also leaves the tag's objects in the
+	// shared repo for repoURL.
+	bundleDir := t.TempDir()
+	def, err := llb.Git(repoURL, "refs/tags/v1", llb.GitChecksum(tagSha), llb.GitCheckoutBundle()).Marshal(ctx)
+	require.NoError(t, err)
+	_, err = c.Solve(ctx, def, SolveOpt{
+		Exports: []ExportEntry{{Type: ExporterLocal, OutputDir: bundleDir}},
+	}, nil)
+	require.NoError(t, err)
+
+	bundleBytes, err := os.ReadFile(filepath.Join(bundleDir, "bundle"))
+	require.NoError(t, err)
+	bundleDgst := digest.FromBytes(bundleBytes)
+	store, err := local.NewStore(t.TempDir())
+	require.NoError(t, err)
+	err = content.WriteBlob(ctx, store, "bundle-"+bundleDgst.String(), bytes.NewReader(bundleBytes),
+		ocispecs.Descriptor{Digest: bundleDgst, Size: int64(len(bundleBytes))})
+	require.NoError(t, err)
+	csID := "git-bundle-oci-store"
+	bundleLocator := fmt.Sprintf("oci-layout+blob://not/real@%s", bundleDgst.String())
+
+	// from here on, everything must come from the bundle
+	server.Close()
+
+	cases := []struct {
+		name string
+		opts []llb.GitOption
+	}{
+		{"tag-pin", []llb.GitOption{llb.GitChecksum(tagSha)}},
+		{"tag-pin-keepgitdir", []llb.GitOption{llb.GitChecksum(tagSha), llb.KeepGitDir()}},
+		// skip-submodules gives it a snapshot key of its own: with KeepGitDir
+		// the key is the tag object, the same as for tag-pin-keepgitdir
+		{"commit-pin-keepgitdir", []llb.GitOption{llb.GitChecksum(commitSha), llb.KeepGitDir(), llb.GitSkipSubmodules()}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			destDir := t.TempDir()
+			opts := append([]llb.GitOption{llb.GitBundleURL(bundleLocator, llb.GitBundleOCIStore("", csID))}, tc.opts...)
+			def, err := llb.Git(repoURL, "refs/tags/v1", opts...).Marshal(sb.Context())
+			require.NoError(t, err)
+
+			_, err = c.Solve(sb.Context(), def, SolveOpt{
+				Exports: []ExportEntry{{Type: ExporterLocal, OutputDir: destDir}},
+				OCIStores: map[string]content.Store{
+					csID: store,
+				},
+			}, nil)
+			require.NoError(t, err)
+
+			dt, err := os.ReadFile(filepath.Join(destDir, "file.txt"))
+			require.NoError(t, err)
+			require.Equal(t, "hello\n", string(dt))
+		})
+	}
+
+	checkAllReleasable(t, c, sb, false)
+}
+
 // testGitBundleRoundTripRegistry mirrors testGitBundleRoundTrip but resolves
 // the bundle blob through a registry using the docker-image+blob:// scheme.
 // The bundle bytes are uploaded directly to the sandbox registry by digest

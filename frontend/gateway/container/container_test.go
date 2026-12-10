@@ -11,6 +11,7 @@ import (
 	resourcestypes "github.com/moby/buildkit/executor/resources/types"
 	gwclient "github.com/moby/buildkit/frontend/gateway/client"
 	opspb "github.com/moby/buildkit/solver/pb"
+	"github.com/moby/buildkit/worker"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -124,3 +125,16 @@ func receiveLifecycleTest[T any](t *testing.T, ch <-chan T, what string) T {
 }
 
 var _ executor.Executor = (*blockingExecutor)(nil)
+
+func TestPrepareMountsInputWrapsInt(t *testing.T) {
+	// On 32-bit platforms these wrap to a negative or zero int and must not
+	// bypass the upper-bound check.
+	for _, input := range []int64{1 << 31, 1 << 32} {
+		mnts := []*opspb.Mount{{Dest: "/mnt", MountType: opspb.MountType_BIND, Input: input, Output: int64(opspb.SkipOutput), Readonly: true}}
+		refs := []*worker.WorkerRef{{}}
+		require.NotPanics(t, func() {
+			_, err := PrepareMounts(t.Context(), nil, nil, nil, "", mnts, refs, nil, runtime.GOOS)
+			require.ErrorContains(t, err, "missing input")
+		}, "input %d", input)
+	}
+}
