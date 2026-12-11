@@ -4,7 +4,7 @@ ARG NODE_VERSION=24
 # DOCTOC_VERSION is the version of doctoc to install
 # see https://github.com/thlorenz/doctoc/tags for available releases.
 # renovate: datasource=github-tags depName=thlorenz/doctoc
-ARG DOCTOC_VERSION=v2.4.1
+ARG DOCTOC_VERSION=v2.5.0
 
 FROM node:${NODE_VERSION}-alpine AS base
 RUN apk add --no-cache git
