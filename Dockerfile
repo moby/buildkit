@@ -45,7 +45,7 @@ ARG DELVE_VERSION=v1.27.2
 ARG DOCKER_VERSION=29.10
 ARG DOCKER_CLI_VERSION=${DOCKER_VERSION}
 # renovate: datasource=github-tags depName=moby/moby versioning=semver
-ARG DIND_VERSION=v25.0.1
+ARG DIND_VERSION=v25.0.18
 # renovate: datasource=docker depName=docker/buildx-bin
 ARG BUILDX_VERSION=0.39.1
 
