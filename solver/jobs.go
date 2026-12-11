@@ -386,26 +386,10 @@ func (s *state) notifyStarted(ctx context.Context, cached bool) func(err error, 
 	}
 }
 
-// notifyCacheKeyFailed reports a cache key failure. The inputs of the vertex
-// may not have been resolved, so they are not reported as cached.
-func (s *state) notifyCacheKeyFailed(ctx context.Context, err error) {
-	pw, _, _ := progress.NewFromContext(ctx)
-	defer pw.Close()
-	s.clientVertexMu.Lock()
-	defer s.clientVertexMu.Unlock()
-	v := &s.clientVertex
-	now := time.Now()
-	v.Started = &now
-	v.Completed = &now
-	v.Cached = false
-	v.Error = err.Error()
-	s.cacheKeyFailed = true
-	pw.Write(identity.NewID(), cacheKeyFailure{vertex: *v})
-}
-
-// notifyCanceled reports a canceled cache key computation, unless the vertex
-// already reported a cache key failure.
-func (s *state) notifyCanceled(ctx context.Context, err error) {
+// notifyCacheKeyErr reports a failed cache key computation, or a canceled one
+// if failed is false. The first failure is kept, and the inputs of a vertex
+// with a failure are not reported as cached.
+func (s *state) notifyCacheKeyErr(ctx context.Context, err error, failed bool) {
 	pw, _, _ := progress.NewFromContext(ctx)
 	defer pw.Close()
 	s.clientVertexMu.Lock()
@@ -414,16 +398,17 @@ func (s *state) notifyCanceled(ctx context.Context, err error) {
 		return
 	}
 	v := &s.clientVertex
-	id := identity.NewID()
-	start := time.Now()
-	v.Started = &start
-	v.Completed = nil
+	now := time.Now()
+	v.Started = &now
+	v.Completed = &now
 	v.Cached = false
-	pw.Write(id, *v)
-	stop := time.Now()
-	v.Completed = &stop
 	v.Error = err.Error()
-	pw.Write(id, *v)
+	if failed {
+		s.cacheKeyFailed = true
+		pw.Write(identity.NewID(), cacheKeyFailure{vertex: *v})
+		return
+	}
+	pw.Write(identity.NewID(), *v)
 }
 
 func (s *state) Release() {
@@ -1280,11 +1265,7 @@ func (s *sharedOp) CalcSlowCache(ctx context.Context, index Index, p PreprocessF
 		s.slowMu.Lock()
 		failed := s.slowCacheErr[index] != nil
 		s.slowMu.Unlock()
-		if failed {
-			s.st.notifyCacheKeyFailed(ctx, err)
-		} else {
-			s.st.notifyCanceled(ctx, err)
-		}
+		s.st.notifyCacheKeyErr(ctx, err, failed)
 		return "", err
 	}
 	return key, nil
