@@ -83,7 +83,7 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - windows-2022 # renovate: datasource=github-runners
+          - windows-2025 # renovate: datasource=github-runners
         worker:
           - containerd
         pkg:
@@ -108,7 +108,7 @@ jobs:
           - ./frontend/dockerfile#11-12
           - ./frontend/dockerfile#12-12
         include:
-          - os: windows-2022 # renovate: datasource=github-runners
+          - os: windows-2025 # renovate: datasource=github-runners
             worker: containerd
             pkg: ./...
             skip-integration-tests: 1
