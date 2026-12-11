@@ -181,3 +181,27 @@ func TestEncoreMergedOutputs(t *testing.T) {
 	require.Contains(t, out, running)
 	require.Equal(t, context.Canceled.Error(), out[running].Error)
 }
+
+func TestEncoreMergedFailedLoad(t *testing.T) {
+	merged := digest.FromString("merged")
+	target := digest.FromString("target")
+	failed := digest.FromString("failed")
+
+	vs := newVertexStream()
+	now := time.Now()
+	vs.append(client.Vertex{Digest: merged})
+	vs.append(client.Vertex{Digest: target, Started: &now, Cached: true})
+	vs.append(client.Vertex{Digest: target, Started: &now, Completed: &now, Cached: true, Error: context.Canceled.Error()})
+	vs.addMerge(mergedVertex{digest: merged, target: target})
+	vs.cacheKeyFailed[failed] = struct{}{}
+	vs.append(client.Vertex{Digest: failed, Inputs: []digest.Digest{merged}, Started: &now, Completed: &now, Error: "failed"})
+
+	out := map[digest.Digest]*client.Vertex{}
+	for _, v := range vs.encore() {
+		out[v.Digest] = v
+	}
+	require.Contains(t, out, merged)
+	v := out[merged]
+	require.True(t, v.Cached, "not reported as cached: %+v", v)
+	require.True(t, v.Skipped, "result of a canceled load reported as used: %+v", v)
+}

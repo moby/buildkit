@@ -252,7 +252,10 @@ func (vs *vertexStream) completedByMerge(dgst digest.Digest) bool {
 		}
 		seen[target] = struct{}{}
 		if _, ok := vs.wasCached[target]; ok {
-			return true
+			// a cache load that failed or was canceled didn't produce a result
+			if v, ok := vs.cache[target]; !ok || v.Error == "" {
+				return true
+			}
 		}
 		if v, ok := vs.cache[target]; ok && v.Completed != nil && v.Error == "" {
 			return true

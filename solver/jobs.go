@@ -1263,9 +1263,14 @@ func (s *sharedOp) CalcSlowCache(ctx context.Context, index Index, p PreprocessF
 		// only a memoized error is a cache key failure, otherwise the
 		// computation was canceled
 		s.slowMu.Lock()
-		failed := s.slowCacheErr[index] != nil
+		failure := s.slowCacheErr[index]
 		s.slowMu.Unlock()
-		s.st.notifyCacheKeyErr(ctx, err, failed)
+		if failure != nil {
+			// also for callers canceled while another one computed it
+			s.st.notifyCacheKeyErr(ctx, failure, true)
+		} else {
+			s.st.notifyCacheKeyErr(ctx, err, false)
+		}
 		return "", err
 	}
 	return key, nil
