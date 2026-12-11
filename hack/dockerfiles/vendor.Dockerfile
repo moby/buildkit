@@ -2,7 +2,7 @@
 
 ARG GO_VERSION=1.27
 # renovate: datasource=docker depName=alpine
-ARG ALPINE_VERSION=3.24
+ARG ALPINE_VERSION=3.25
 
 FROM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS base
 RUN apk add --no-cache git rsync
