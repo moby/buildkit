@@ -64,6 +64,7 @@ type state struct {
 	vtx            Vertex
 	clientVertex   client.Vertex
 	clientVertexMu sync.Mutex    // protects mutable clientVertex fields
+	cacheKeyFailed bool          // clientVertex reports a cache key failure, protected by clientVertexMu
 	origDigest     digest.Digest // original LLB digest. TODO: probably better to use string ID so this isn't needed
 
 	mu    sync.RWMutex
@@ -253,6 +254,11 @@ func (s *state) setEdge(index Index, targetEdge *edge, targetState *state) {
 	targetEdge.takeOwnership(e)
 
 	if targetState != nil {
+		// consumers of this vertex get the target's result
+		pw, _, _ := progress.NewFromContext(progress.WithProgress(context.TODO(), s.mpw))
+		pw.Write(identity.NewID(), mergedVertex{digest: s.clientVertex.Digest, target: targetState.clientVertex.Digest})
+		pw.Close()
+
 		targetState.addJobs(s, map[*state]struct{}{})
 		targetState.mu.Lock()
 		targetState.releasers = append(targetState.releasers, s.releasers...)
@@ -330,18 +336,22 @@ func (s *state) combinedCacheManager() CacheManager {
 	return NewCombinedCacheManager(cms, mainCache)
 }
 
-// writeVertexSnapshot can read progress concurrently with
-// notifyStarted, which is the only writer of the mutable vertex fields.
+// writeVertexSnapshot can read progress concurrently with the notify
+// methods, which write the mutable vertex fields under clientVertexMu.
 func (s *state) writeVertexSnapshot(pw progress.Writer) {
 	s.clientVertexMu.Lock()
 	defer s.clientVertexMu.Unlock()
 	// Keep the snapshot and write together so a newer update cannot be
 	// published before this snapshot.
+	if s.cacheKeyFailed {
+		pw.Write(identity.NewID(), cacheKeyFailure{vertex: s.clientVertex})
+		return
+	}
 	pw.Write(identity.NewID(), s.clientVertex)
 }
 
 // vertexFailed lets the ancestor walk read the error concurrently with
-// progress updates from notifyStarted.
+// progress updates from the notify methods.
 func (s *state) vertexFailed() bool {
 	s.clientVertexMu.Lock()
 	defer s.clientVertexMu.Unlock()
@@ -356,6 +366,7 @@ func (s *state) notifyStarted(ctx context.Context, cached bool) func(err error, 
 	v.Started = &start
 	v.Completed = nil
 	v.Cached = cached
+	s.cacheKeyFailed = false
 	id := identity.NewID()
 	pw.Write(id, *v)
 	s.clientVertexMu.Unlock()
@@ -373,6 +384,46 @@ func (s *state) notifyStarted(ctx context.Context, cached bool) func(err error, 
 		}
 		pw.Write(id, *v)
 	}
+}
+
+// notifyCacheKeyFailed reports a cache key failure. The inputs of the vertex
+// may not have been resolved, so they are not reported as cached.
+func (s *state) notifyCacheKeyFailed(ctx context.Context, err error) {
+	pw, _, _ := progress.NewFromContext(ctx)
+	defer pw.Close()
+	s.clientVertexMu.Lock()
+	defer s.clientVertexMu.Unlock()
+	v := &s.clientVertex
+	now := time.Now()
+	v.Started = &now
+	v.Completed = &now
+	v.Cached = false
+	v.Error = err.Error()
+	s.cacheKeyFailed = true
+	pw.Write(identity.NewID(), cacheKeyFailure{vertex: *v})
+}
+
+// notifyCanceled reports a canceled cache key computation, unless the vertex
+// already reported a cache key failure.
+func (s *state) notifyCanceled(ctx context.Context, err error) {
+	pw, _, _ := progress.NewFromContext(ctx)
+	defer pw.Close()
+	s.clientVertexMu.Lock()
+	defer s.clientVertexMu.Unlock()
+	if s.cacheKeyFailed {
+		return
+	}
+	v := &s.clientVertex
+	id := identity.NewID()
+	start := time.Now()
+	v.Started = &start
+	v.Completed = nil
+	v.Cached = false
+	pw.Write(id, *v)
+	stop := time.Now()
+	v.Completed = &stop
+	v.Error = err.Error()
+	pw.Write(id, *v)
 }
 
 func (s *state) Release() {
@@ -1224,8 +1275,16 @@ func (s *sharedOp) CalcSlowCache(ctx context.Context, index Index, p PreprocessF
 		if s.st.mspan.Span != nil {
 			ctx = trace.ContextWithSpan(ctx, s.st.mspan)
 		}
-		notifyCompleted := s.st.notifyStarted(ctx, false)
-		notifyCompleted(err, false)
+		// only a memoized error is a cache key failure, otherwise the
+		// computation was canceled
+		s.slowMu.Lock()
+		failed := s.slowCacheErr[index] != nil
+		s.slowMu.Unlock()
+		if failed {
+			s.st.notifyCacheKeyFailed(ctx, err)
+		} else {
+			s.st.notifyCanceled(ctx, err)
+		}
 		return "", err
 	}
 	return key, nil
