@@ -27,6 +27,7 @@ env:
   GO_VERSION: "1.27"
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_IMAGE: "moby/buildkit:latest"
+  # renovate: datasource=github-releases depName=docker/scout-cli
   SCOUT_VERSION: "1.20.2"
   IMAGE_NAME: "moby/buildkit"
   DESTDIR: "./bin"
@@ -94,7 +95,7 @@ jobs:
       contents: read # same as global permission
       id-token: write # for signing attestation(s) with GitHub OIDC Token
     with:
-      runner: ubuntu-26.04
+      runner: ubuntu-26.04 # renovate: datasource=github-runners
       buildkit-proxy-network: true
       artifact-name: buildkit-binaries
       artifact-upload: true
@@ -216,7 +217,7 @@ jobs:
       contents: read # same as global permission
       id-token: write # for signing attestations, cache entries and logging in to Docker Hub with GitHub OIDC
     with:
-      runner: ubuntu-26.04
+      runner: ubuntu-26.04 # renovate: datasource=github-runners
       buildkit-proxy-network: true
       target: image-cross
       cache: true

@@ -1,44 +1,67 @@
 # syntax=docker/dockerfile-upstream:master
 
+### Release images and build toolchain
+ARG GO_VERSION=1.27
+ARG EXPORT_BASE=alpine
+# renovate: datasource=docker depName=alpine
+ARG ALPINE_VERSION=3.24
+# renovate: datasource=docker depName=ubuntu
+ARG UBUNTU_VERSION=24.04
+# renovate: datasource=docker depName=tonistiigi/xx
+ARG XX_VERSION=1.10.0
+# renovate: datasource=github-tags depName=opencontainers/runc
 ARG RUNC_VERSION=v1.6.0
-ARG CONTAINERD_VERSION=v2.4.3
-# CONTAINERD_ALT_VERSION_... defines fallback containerd version for integration tests
-ARG CONTAINERD_ALT_VERSION_23=v2.3.8
-ARG REGISTRY_VERSION=v2.8.3
+# renovate: datasource=github-tags depName=rootless-containers/rootlesskit
 ARG ROOTLESSKIT_VERSION=v3.4.0
+# renovate: datasource=docker depName=tonistiigi/binfmt versioning=regex:^buildkit-v(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)-(?<build>\d+)$
+ARG BINFMT_VERSION=buildkit-v10.2.3-66@sha256:6014c1e52b8e51a67fbf76f691ffbe20ac0204c31c2f086df3e8ef3ce134b488
+# renovate: datasource=github-releases depName=containernetworking/plugins
 ARG CNI_VERSION=v1.10.0
+
+### Test and debug tooling
+# renovate: datasource=github-tags depName=containerd/containerd
+ARG CONTAINERD_VERSION=v2.4.3
+# renovate: datasource=github-tags depName=containerd/containerd versioning=regex:^v(?<major>2)\.(?<minor>3)\.(?<patch>\d+)$
+ARG CONTAINERD_ALT_VERSION_23=v2.3.8
+# renovate: datasource=github-tags depName=distribution/distribution
+ARG REGISTRY_VERSION=v2.8.3
+# renovate: datasource=github-tags depName=containerd/stargz-snapshotter
 ARG STARGZ_SNAPSHOTTER_VERSION=v0.19.1
+# renovate: datasource=github-tags depName=containerd/nerdctl
 ARG NERDCTL_VERSION=v2.4.2
+# renovate: datasource=github-tags depName=containers/dnsname
 ARG DNSNAME_VERSION=v1.3.1
+# renovate: datasource=github-releases depName=dragonflyoss/nydus
 ARG NYDUS_VERSION=v2.4.6
+# renovate: datasource=docker depName=pgsty/silo versioning=regex:^RELEASE\.(?<major>\d{4})-(?<minor>\d{2})-(?<patch>\d{2})T00-00-00Z$
 ARG SILO_VERSION=RELEASE.2026-11-12T00-00-00Z
+# renovate: datasource=npm depName=azurite
 ARG AZURITE_VERSION=3.38.0
+# renovate: datasource=github-tags depName=gotestyourself/gotestsum
 ARG GOTESTSUM_VERSION=v1.13.0
+# renovate: datasource=github-tags depName=go-delve/delve
 ARG DELVE_VERSION=v1.27.2
+# renovate: datasource=docker depName=moby/moby-bin
 ARG DOCKER_VERSION=29.10
 ARG DOCKER_CLI_VERSION=${DOCKER_VERSION}
+# renovate: datasource=github-tags depName=moby/moby versioning=semver
+ARG DIND_VERSION=v25.0.1
+# renovate: datasource=docker depName=docker/buildx-bin
 ARG BUILDX_VERSION=0.39.1
 
-ARG EXPORT_BASE=alpine
-ARG ALPINE_VERSION=3.24
-ARG UBUNTU_VERSION=24.04
-
-ARG GO_VERSION=1.27
-ARG XX_VERSION=1.10.0
 ARG BUILDKIT_DEBUG
 
-# silo for s3 integration tests
 FROM pgsty/silo:${SILO_VERSION} AS silo
+FROM moby/moby-bin:$DOCKER_VERSION AS docker-engine
+FROM dockereng/cli-bin:$DOCKER_CLI_VERSION AS docker-cli
+FROM docker/buildx-bin:$BUILDX_VERSION AS docker-buildx
+FROM tonistiigi/binfmt:${BINFMT_VERSION} AS binfmt
 
 # xx is a helper for cross-compilation
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:${XX_VERSION} AS xx
 
 # golatest is alias for Go base image
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS golatest
-
-FROM moby/moby-bin:$DOCKER_VERSION AS docker-engine
-FROM dockereng/cli-bin:$DOCKER_CLI_VERSION AS docker-cli
-FROM docker/buildx-bin:$BUILDX_VERSION AS docker-buildx
 
 # gobuild-base is base stage for compiling go/cgo
 FROM golatest AS gobuild-base
@@ -178,8 +201,7 @@ FROM scratch AS cni-plugins-export-squashed
 COPY --from=cni-plugins-export / /
 
 FROM --platform=$BUILDPLATFORM alpine:${ALPINE_VERSION} AS binfmt-filter
-# built from https://github.com/tonistiigi/binfmt/releases/tag/buildkit%2Fv10.2.3-66
-COPY --link --from=tonistiigi/binfmt:buildkit-v10.2.3-66@sha256:6014c1e52b8e51a67fbf76f691ffbe20ac0204c31c2f086df3e8ef3ce134b488 / /out/
+COPY --link --from=binfmt / /out/
 WORKDIR /out/
 RUN rm -f buildkit-qemu-loongarch64 buildkit-qemu-mips64 buildkit-qemu-mips64el
 
@@ -438,7 +460,8 @@ ARG AZURITE_VERSION
 RUN apk add --no-cache nodejs npm \
   && npm install -g azurite@${AZURITE_VERSION}
 # The entrypoint script is needed for enabling nested cgroup v2 (https://github.com/moby/buildkit/issues/3265#issuecomment-1309631736)
-RUN curl -fsSL https://raw.githubusercontent.com/moby/moby/v25.0.1/hack/dind > /docker-entrypoint.sh \
+ARG DIND_VERSION
+RUN curl -fsSL "https://raw.githubusercontent.com/moby/moby/${DIND_VERSION}/hack/dind" > /docker-entrypoint.sh \
   && chmod 0755 /docker-entrypoint.sh
 ENTRYPOINT ["/docker-entrypoint.sh"]
 # musl is needed to directly use the registry binary that is built on alpine

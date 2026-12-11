@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG GO_VERSION=1.27
+# renovate: datasource=github-tags depName=golang/vuln
 ARG GOVULNCHECK_VERSION=v1.3.0
 ARG FORMAT="text"
 
