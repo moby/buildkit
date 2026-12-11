@@ -28,7 +28,7 @@ ARG REGISTRY_VERSION=v2.8.3
 # renovate: datasource=github-tags depName=containerd/stargz-snapshotter
 ARG STARGZ_SNAPSHOTTER_VERSION=v0.19.1
 # renovate: datasource=github-tags depName=containerd/nerdctl
-ARG NERDCTL_VERSION=v2.4.2
+ARG NERDCTL_VERSION=v2.4.3
 # renovate: datasource=github-tags depName=containers/dnsname
 ARG DNSNAME_VERSION=v1.3.1
 # renovate: datasource=github-releases depName=dragonflyoss/nydus
