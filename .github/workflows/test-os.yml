@@ -74,6 +74,9 @@ jobs:
 
   test-windows-amd64:
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read # same as global permission
+      id-token: write # for Codecov authentication
     needs:
       - build
     env:
@@ -176,7 +179,7 @@ jobs:
           env_vars: RUNNER_OS
           flags: unit
           disable_file_fixes: true
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
+          use_oidc: true
       -
         name: Generate annotations
         if: always()
