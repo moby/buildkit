@@ -6,7 +6,7 @@ ARG EXPORT_BASE=alpine
 # renovate: datasource=docker depName=alpine
 ARG ALPINE_VERSION=3.25
 # renovate: datasource=docker depName=ubuntu
-ARG UBUNTU_VERSION=24.04
+ARG UBUNTU_VERSION=26.04
 # renovate: datasource=docker depName=tonistiigi/xx
 ARG XX_VERSION=1.10.0
 # renovate: datasource=github-tags depName=opencontainers/runc
