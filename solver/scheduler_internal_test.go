@@ -25,6 +25,62 @@ func init() {
 	}
 }
 
+type namedVertex struct {
+	Vertex
+	name string
+}
+
+func (v namedVertex) Name() string { return v.name }
+
+func TestSharedVertexProgressName(t *testing.T) {
+	s := NewSolver(SolverOpt{ResolveOpFunc: testOpResolver})
+	defer s.Close()
+	v := vtxConst(1, vtxOpt{})
+	var resultID string
+	for _, name := range []string{"using .dockerignore", "using dev.Dockerfile.dockerignore"} {
+		j, err := s.NewJob(name)
+		require.NoError(t, err)
+		defer j.Discard() // Keep the first job's vertex active for the second build.
+		if resultID != "" {
+			// A different vertex with the same cache key can attach the job
+			// to the shared state before it directly loads that digest.
+			merged, err := j.Build(t.Context(), Edge{Vertex: vtxConst(1, vtxOpt{})})
+			require.NoError(t, err)
+			defer merged.Release(t.Context())
+		}
+		res, err := j.Build(t.Context(), Edge{Vertex: namedVertex{Vertex: v, name: name}})
+		require.NoError(t, err)
+		defer res.Release(t.Context())
+		if resultID == "" {
+			resultID = res.ID()
+		}
+		require.Equal(t, resultID, res.ID())
+
+		// Loading the same digest again in one job keeps its original name.
+		alias, err := j.Build(t.Context(), Edge{Vertex: namedVertex{Vertex: v, name: "another name"}})
+		require.NoError(t, err)
+		defer alias.Release(t.Context())
+
+		j.CloseProgress()
+		updates := make(chan *client.SolveStatus)
+		var eg errgroup.Group
+		eg.Go(func() error { return j.Status(t.Context(), updates) })
+		var names []string
+		for update := range updates {
+			for _, vertex := range update.Vertexes {
+				if vertex.Digest == v.Digest() {
+					names = append(names, vertex.Name)
+				}
+			}
+		}
+		require.NoError(t, eg.Wait())
+		require.NotEmpty(t, names)
+		for _, got := range names {
+			require.Equal(t, name, got)
+		}
+	}
+}
+
 func TestProgressSnapshotDuringCompletion(t *testing.T) {
 	t.Parallel()
 	for range 100 {

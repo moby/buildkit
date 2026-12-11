@@ -442,6 +442,7 @@ type Job struct {
 	pw            progress.Writer
 	span          trace.Span
 	values        bkmaps.SyncMap[string, any]
+	progressNames bkmaps.SyncMap[digest.Digest, string]
 	id            string
 	startedTime   time.Time
 	completedTime time.Time
@@ -703,9 +704,10 @@ func (jl *Solver) loadUnlocked(ctx context.Context, v, parent Vertex, j *Job, ca
 	}
 
 	if j != nil {
-		if _, ok := st.jobs[j]; !ok {
-			st.jobs[j] = struct{}{}
-		}
+		// An edge merge can attach the job before it loads this vertex.
+		// Keep the name from the job's first direct load of the digest.
+		j.progressNames.LoadOrStore(st.vtx.Digest(), origVtx.Name())
+		st.jobs[j] = struct{}{}
 	}
 	st.mu.Unlock()
 
