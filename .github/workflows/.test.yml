@@ -34,7 +34,7 @@ env:
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_IMAGE: "moby/buildkit:latest"
   # renovate: datasource=npm depName=js-yaml
-  JS_YAML_VERSION: "5.5.1"
+  JS_YAML_VERSION: "5.6.0"
 
 jobs:
   prepare:
