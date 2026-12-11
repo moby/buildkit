@@ -6,7 +6,7 @@ ARG ALPINE_VERSION=3.25
 # renovate: datasource=docker depName=tonistiigi/xx
 ARG XX_VERSION=1.10.0
 # renovate: datasource=docker depName=yoheimuta/protolint
-ARG PROTOLINT_VERSION=0.56.4
+ARG PROTOLINT_VERSION=0.59.1
 # renovate: datasource=github-releases depName=golangci/golangci-lint
 ARG GOLANGCI_LINT_VERSION=v2.15.0
 ARG GOLANGCI_FROM_SOURCE=false
