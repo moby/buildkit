@@ -2226,7 +2226,9 @@ COPY [--mtime=<timestamp>] <src> ... <dest>
 
 The `--mtime` flag sets the modification timestamp of copied files, symlinks,
 and any destination directories created by the instruction (not supported on
-Windows targets).
+Windows targets). On workers using containerd’s native snapshotter, preparing a
+later writable layer can change directory timestamps as the snapshotter copies
+the parent tree.
 
 `<timestamp>` accepts:
 
