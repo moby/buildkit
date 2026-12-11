@@ -3,7 +3,7 @@
 
 ARG GO_VERSION=1.27
 # renovate: datasource=docker depName=alpine
-ARG ALPINE_VERSION=3.24
+ARG ALPINE_VERSION=3.25
 # renovate: datasource=docker depName=debian versioning=debian
 ARG DEBIAN_VERSION=trixie
 
