@@ -1418,6 +1418,7 @@ func TestPersistence(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, dgstFileData0, dgst)
 
+	ClearCacheContext(ensureOriginMetadata(ref))
 	err = ref.Release(t.Context())
 	require.NoError(t, err)
 
@@ -1425,7 +1426,6 @@ func TestPersistence(t *testing.T) {
 
 	// we can't close snapshotter and open it twice (especially, its internal bbolt store)
 	cleanup()
-	getDefaultManager().lru.Purge()
 	cm, cleanup = setupCacheManager(t, tmpdir, "native", snapshotter)
 	t.Cleanup(cleanup)
 
