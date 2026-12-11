@@ -28,6 +28,10 @@ const (
 	Control_Info_FullMethodName               = "/moby.buildkit.v1.Control/Info"
 	Control_ListenBuildHistory_FullMethodName = "/moby.buildkit.v1.Control/ListenBuildHistory"
 	Control_UpdateBuildHistory_FullMethodName = "/moby.buildkit.v1.Control/UpdateBuildHistory"
+	Control_ListCacheMounts_FullMethodName    = "/moby.buildkit.v1.Control/ListCacheMounts"
+	Control_CreateCacheMount_FullMethodName   = "/moby.buildkit.v1.Control/CreateCacheMount"
+	Control_RemoveCacheMount_FullMethodName   = "/moby.buildkit.v1.Control/RemoveCacheMount"
+	Control_ResetCacheMount_FullMethodName    = "/moby.buildkit.v1.Control/ResetCacheMount"
 )
 
 // ControlClient is the client API for Control service.
@@ -43,6 +47,13 @@ type ControlClient interface {
 	Info(ctx context.Context, in *InfoRequest, opts ...grpc.CallOption) (*InfoResponse, error)
 	ListenBuildHistory(ctx context.Context, in *BuildHistoryRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[BuildHistoryEvent], error)
 	UpdateBuildHistory(ctx context.Context, in *UpdateBuildHistoryRequest, opts ...grpc.CallOption) (*UpdateBuildHistoryResponse, error)
+	// Host-backed cache mounts keep the contents of a cache mount ID in a
+	// directory on the daemon host instead of the snapshotter. Clients manage
+	// them by ID only; where the directories are stays a daemon detail.
+	ListCacheMounts(ctx context.Context, in *ListCacheMountsRequest, opts ...grpc.CallOption) (*ListCacheMountsResponse, error)
+	CreateCacheMount(ctx context.Context, in *CreateCacheMountRequest, opts ...grpc.CallOption) (*CreateCacheMountResponse, error)
+	RemoveCacheMount(ctx context.Context, in *RemoveCacheMountRequest, opts ...grpc.CallOption) (*RemoveCacheMountResponse, error)
+	ResetCacheMount(ctx context.Context, in *ResetCacheMountRequest, opts ...grpc.CallOption) (*ResetCacheMountResponse, error)
 }
 
 type controlClient struct {
@@ -173,6 +184,46 @@ func (c *controlClient) UpdateBuildHistory(ctx context.Context, in *UpdateBuildH
 	return out, nil
 }
 
+func (c *controlClient) ListCacheMounts(ctx context.Context, in *ListCacheMountsRequest, opts ...grpc.CallOption) (*ListCacheMountsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListCacheMountsResponse)
+	err := c.cc.Invoke(ctx, Control_ListCacheMounts_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlClient) CreateCacheMount(ctx context.Context, in *CreateCacheMountRequest, opts ...grpc.CallOption) (*CreateCacheMountResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateCacheMountResponse)
+	err := c.cc.Invoke(ctx, Control_CreateCacheMount_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlClient) RemoveCacheMount(ctx context.Context, in *RemoveCacheMountRequest, opts ...grpc.CallOption) (*RemoveCacheMountResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RemoveCacheMountResponse)
+	err := c.cc.Invoke(ctx, Control_RemoveCacheMount_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlClient) ResetCacheMount(ctx context.Context, in *ResetCacheMountRequest, opts ...grpc.CallOption) (*ResetCacheMountResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResetCacheMountResponse)
+	err := c.cc.Invoke(ctx, Control_ResetCacheMount_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlServer is the server API for Control service.
 // All implementations should embed UnimplementedControlServer
 // for forward compatibility.
@@ -186,6 +237,13 @@ type ControlServer interface {
 	Info(context.Context, *InfoRequest) (*InfoResponse, error)
 	ListenBuildHistory(*BuildHistoryRequest, grpc.ServerStreamingServer[BuildHistoryEvent]) error
 	UpdateBuildHistory(context.Context, *UpdateBuildHistoryRequest) (*UpdateBuildHistoryResponse, error)
+	// Host-backed cache mounts keep the contents of a cache mount ID in a
+	// directory on the daemon host instead of the snapshotter. Clients manage
+	// them by ID only; where the directories are stays a daemon detail.
+	ListCacheMounts(context.Context, *ListCacheMountsRequest) (*ListCacheMountsResponse, error)
+	CreateCacheMount(context.Context, *CreateCacheMountRequest) (*CreateCacheMountResponse, error)
+	RemoveCacheMount(context.Context, *RemoveCacheMountRequest) (*RemoveCacheMountResponse, error)
+	ResetCacheMount(context.Context, *ResetCacheMountRequest) (*ResetCacheMountResponse, error)
 }
 
 // UnimplementedControlServer should be embedded to have
@@ -221,6 +279,18 @@ func (UnimplementedControlServer) ListenBuildHistory(*BuildHistoryRequest, grpc.
 }
 func (UnimplementedControlServer) UpdateBuildHistory(context.Context, *UpdateBuildHistoryRequest) (*UpdateBuildHistoryResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UpdateBuildHistory not implemented")
+}
+func (UnimplementedControlServer) ListCacheMounts(context.Context, *ListCacheMountsRequest) (*ListCacheMountsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListCacheMounts not implemented")
+}
+func (UnimplementedControlServer) CreateCacheMount(context.Context, *CreateCacheMountRequest) (*CreateCacheMountResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateCacheMount not implemented")
+}
+func (UnimplementedControlServer) RemoveCacheMount(context.Context, *RemoveCacheMountRequest) (*RemoveCacheMountResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RemoveCacheMount not implemented")
+}
+func (UnimplementedControlServer) ResetCacheMount(context.Context, *ResetCacheMountRequest) (*ResetCacheMountResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ResetCacheMount not implemented")
 }
 func (UnimplementedControlServer) testEmbeddedByValue() {}
 
@@ -372,6 +442,78 @@ func _Control_UpdateBuildHistory_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Control_ListCacheMounts_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListCacheMountsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).ListCacheMounts(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_ListCacheMounts_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).ListCacheMounts(ctx, req.(*ListCacheMountsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Control_CreateCacheMount_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateCacheMountRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).CreateCacheMount(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_CreateCacheMount_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).CreateCacheMount(ctx, req.(*CreateCacheMountRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Control_RemoveCacheMount_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RemoveCacheMountRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).RemoveCacheMount(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_RemoveCacheMount_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).RemoveCacheMount(ctx, req.(*RemoveCacheMountRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Control_ResetCacheMount_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResetCacheMountRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).ResetCacheMount(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_ResetCacheMount_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).ResetCacheMount(ctx, req.(*ResetCacheMountRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Control_ServiceDesc is the grpc.ServiceDesc for Control service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -398,6 +540,22 @@ var Control_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "UpdateBuildHistory",
 			Handler:    _Control_UpdateBuildHistory_Handler,
+		},
+		{
+			MethodName: "ListCacheMounts",
+			Handler:    _Control_ListCacheMounts_Handler,
+		},
+		{
+			MethodName: "CreateCacheMount",
+			Handler:    _Control_CreateCacheMount_Handler,
+		},
+		{
+			MethodName: "RemoveCacheMount",
+			Handler:    _Control_RemoveCacheMount_Handler,
+		},
+		{
+			MethodName: "ResetCacheMount",
+			Handler:    _Control_ResetCacheMount_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
