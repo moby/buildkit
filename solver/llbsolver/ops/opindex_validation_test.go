@@ -3,7 +3,10 @@ package ops
 import (
 	"testing"
 
+	"github.com/moby/buildkit/solver"
+	"github.com/moby/buildkit/solver/llbsolver/errdefs"
 	"github.com/moby/buildkit/solver/pb"
+	"github.com/moby/buildkit/worker"
 	"github.com/stretchr/testify/require"
 )
 
@@ -144,5 +147,44 @@ func TestFileSymlinkOwnerUnboundedInput(t *testing.T) {
 			require.ErrorContains(t, err, "invalid user index: 1")
 			rb.checkReleased(t, outs)
 		})
+	}
+}
+
+func TestExecMountInputWrapsInt(t *testing.T) {
+	// On 32-bit platforms these wrap to a negative or zero int and must not
+	// bypass the upper-bound check.
+	for _, input := range []int64{1 << 31, 1 << 32} {
+		op := &ExecOp{
+			op: &pb.ExecOp{
+				Meta:   &pb.Meta{Args: []string{"x"}},
+				Mounts: []*pb.Mount{{Dest: "/", Input: input}},
+			},
+			numInputs: 1,
+		}
+		require.NotPanics(t, func() {
+			_, _, err := op.CacheMap(t.Context(), testJobContext(t), 1)
+			require.ErrorContains(t, err, "invalid mountinput")
+		}, "input %d", input)
+	}
+}
+
+func TestExecMountInputWrapsIntErrorCleanup(t *testing.T) {
+	// TMPFS mounts skip getMountDeps, so PrepareMounts rejects the input and
+	// Exec's error cleanup must not index inputs with a wrapped value.
+	for _, input := range []int64{1 << 31, 1 << 32} {
+		op := &ExecOp{
+			op: &pb.ExecOp{
+				Meta:   &pb.Meta{Args: []string{"x"}},
+				Mounts: []*pb.Mount{{Dest: "/tmp", MountType: pb.MountType_TMPFS, Input: input}},
+			},
+			numInputs: 1,
+		}
+		inputs := []solver.Result{worker.NewWorkerRefResult(nil, nil)}
+		require.NotPanics(t, func() {
+			_, err := op.Exec(t.Context(), testJobContext(t), inputs)
+			require.ErrorContains(t, err, "missing input")
+			var execErr *errdefs.ExecError
+			require.ErrorAs(t, err, &execErr)
+		}, "input %d", input)
 	}
 }

@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile-upstream:master
 
 ARG GO_VERSION=1.27
+# renovate: datasource=docker depName=debian versioning=debian
 ARG DEBIAN_VERSION=trixie
+# renovate: datasource=github-releases depName=protocolbuffers/protobuf
 ARG PROTOC_VERSION=3.14.0
+# renovate: datasource=github-digest depName=googleapis/googleapis branch=master
 ARG PROTOC_GOOGLEAPIS_VERSION=2af421884dd468d565137215c946ebe4e245ae26
 
 # protoc is dynamically linked to glibc so can't use alpine base

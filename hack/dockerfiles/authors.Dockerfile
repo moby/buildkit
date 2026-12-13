@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile-upstream:master
 
-ARG ALPINE_VERSION=3.24
+# renovate: datasource=docker depName=alpine
+ARG ALPINE_VERSION=3.25
 
 FROM alpine:${ALPINE_VERSION} AS gen
 RUN apk add --no-cache git

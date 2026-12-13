@@ -200,10 +200,10 @@ func PrepareMounts(ctx context.Context, mm *mounts.MountManager, cm cache.Manage
 
 		// if mount is based on input validate and load it
 		if m.Input != int64(opspb.Empty) {
-			if int(m.Input) >= len(refs) {
+			if m.Input < 0 || m.Input >= int64(len(refs)) {
 				return p, errors.Errorf("missing input %d", m.Input)
 			}
-			ref = refs[int(m.Input)].ImmutableRef
+			ref = refs[m.Input].ImmutableRef
 			mountable = ref
 		}
 
@@ -309,7 +309,11 @@ func PrepareMounts(ctx context.Context, mm *mounts.MountManager, cm cache.Manage
 		} else {
 			mws := MountWithSession(mountable, g)
 			dest := m.Dest
-			if !system.IsAbs(filepath.Clean(dest), platform) {
+			if system.IsNamedPipePath(dest, platform) {
+				// Windows named pipe destinations (e.g. a forwarded SSH agent
+				// at \\.\pipe\openssh-ssh-agent) are device paths used verbatim;
+				// they must not be cleaned or joined to the working directory.
+			} else if !system.IsAbs(filepath.Clean(dest), platform) {
 				dest = filepath.Join("/", cwd, dest)
 			}
 			mws.Dest = dest

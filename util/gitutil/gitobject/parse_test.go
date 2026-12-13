@@ -182,6 +182,52 @@ v0.25.0-rc1
 	require.Equal(t, -7*3600, offset)
 }
 
+// TestParseTagSignatureBoundary checks that the signature of a tag starts at
+// the last signature marker, like in git, so everything before it is signed.
+func TestParseTagSignatureBoundary(t *testing.T) {
+	const header = "object c8fad61a079f8272be5559fe473171a8f6333679\ntype commit\ntag v1\ntagger T <t@example.com> 1758658255 -0700\n\n"
+	tests := []struct {
+		name    string
+		body    string
+		message string
+		sig     string
+	}{
+		{
+			name:    "single",
+			body:    "msg\n-----BEGIN PGP SIGNATURE-----\nA\n-----END PGP SIGNATURE-----\n",
+			message: "msg",
+			sig:     "-----BEGIN PGP SIGNATURE-----\nA\n-----END PGP SIGNATURE-----\n",
+		},
+		{
+			name:    "appended",
+			body:    "msg\n-----BEGIN PGP SIGNATURE-----\nA\n-----END PGP SIGNATURE-----\nINJECTED\n-----BEGIN PGP SIGNATURE-----\nB\n-----END PGP SIGNATURE-----\n",
+			message: "msg\n-----BEGIN PGP SIGNATURE-----\nA\n-----END PGP SIGNATURE-----\nINJECTED",
+			sig:     "-----BEGIN PGP SIGNATURE-----\nB\n-----END PGP SIGNATURE-----\n",
+		},
+		{
+			name:    "other marker",
+			body:    "msg\n-----BEGIN SSH SIGNATURE-----\nA\n-----END SSH SIGNATURE-----\nINJECTED\n-----BEGIN PGP MESSAGE-----\nB\n",
+			message: "msg\n-----BEGIN SSH SIGNATURE-----\nA\n-----END SSH SIGNATURE-----\nINJECTED",
+			sig:     "-----BEGIN PGP MESSAGE-----\nB\n",
+		},
+		{
+			name:    "marker prefix",
+			body:    "msg\n-----BEGIN PGP SIGNATURE-----\nA\n-----END PGP SIGNATURE-----\nINJECTED\n-----BEGIN PGP SIGNATURE-----x\n",
+			message: "msg\n-----BEGIN PGP SIGNATURE-----\nA\n-----END PGP SIGNATURE-----\nINJECTED",
+			sig:     "-----BEGIN PGP SIGNATURE-----x\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj, err := Parse([]byte(header + tt.body))
+			require.NoError(t, err)
+			require.Equal(t, tt.message, obj.Message)
+			require.Equal(t, tt.sig, obj.Signature)
+			require.Equal(t, header+tt.message+"\n", obj.SignedData)
+		})
+	}
+}
+
 func TestParseActor(t *testing.T) {
 	tests := []struct {
 		name     string

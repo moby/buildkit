@@ -2,7 +2,9 @@
 # check=error=true
 
 ARG GO_VERSION=1.27
-ARG ALPINE_VERSION=3.24
+# renovate: datasource=docker depName=alpine
+ARG ALPINE_VERSION=3.25
+# renovate: datasource=docker depName=debian versioning=debian
 ARG DEBIAN_VERSION=trixie
 
 ARG BUILD_LOONG64=${TARGETPLATFORM#linux/amd64}

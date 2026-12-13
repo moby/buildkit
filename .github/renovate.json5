@@ -1,0 +1,116 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigestsToSemver",
+    "helpers:githubDigestChangelogs",
+    ":gitSignOff"
+  ],
+  "enabledManagers": ["github-actions", "custom.regex"],
+  "ignorePaths": ["vendor/**"],
+  "prHourlyLimit": 0,
+  "minimumReleaseAge": "2 days",
+  "internalChecksFilter": "strict",
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "commitMessageSuffix": ""
+  },
+  "labels": ["area/dependencies", "bot"],
+  "semanticCommits": "disabled",
+  "commitMessagePrefix": "deps{{#if isVulnerabilityAlert}}(security){{/if}}:",
+  "customManagers": [
+    {
+      // Track annotated tool versions in workflow environment variables.
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/.*\\.ya?ml$/"],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)[ \\t]*\\r?\\n[ \\t]+\\w+: \"(?<currentValue>[^\"\\s]+)\""
+      ]
+    },
+    {
+      // Track runner labels marked with inline comments in workflow YAML and scripts.
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/.*\\.ya?ml$/"],
+      "matchStrings": [
+        "(?<depName>ubuntu|windows|macos)-(?<currentValue>[0-9][a-zA-Z0-9.-]*)(?:\\]|';)?[ \\t]+(?:#|//) renovate: datasource=(?<datasource>github-runners)\\b"
+      ],
+      "versioningTemplate": "docker"
+    },
+    {
+      // Track image and tool versions declared in annotated Dockerfile ARGs.
+      "customType": "regex",
+      "managerFilePatterns": ["**/*Dockerfile*"],
+      "versioningTemplate": "{{#if versioning}}{{{versioning}}}{{else}}{{#if (equals datasource 'docker')}}docker{{else}}semver-coerced{{/if}}{{/if}}",
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?[ \\t]*\\r?\\n[ \\t]*ARG[ \\t]+\\w+=\"?(?<currentValue>[^\\s\"@]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\"?"
+      ]
+    },
+    {
+      // Track the annotated Google APIs branch while pinning its full commit SHA.
+      "customType": "regex",
+      "managerFilePatterns": ["hack/dockerfiles/generated-files.Dockerfile"],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>github-digest) depName=(?<depName>\\S+) branch=(?<currentValue>\\S+)[ \\t]*\\r?\\nARG PROTOC_GOOGLEAPIS_VERSION=(?<currentDigest>[0-9a-f]{40})(?:\\r?\\n|$)"
+      ],
+      "versioningTemplate": "exact"
+    }
+  ],
+  "packageRules": [
+    {
+      // Allow the monthly snapshot update even when the branch tip is recent.
+      "matchDepNames": ["googleapis/googleapis"],
+      "schedule": ["* * 1 * *"],
+      "minimumReleaseAge": null
+    },
+    {
+      // The protoc download URL adds the release tag's v prefix.
+      "matchDepNames": ["protocolbuffers/protobuf"],
+      "extractVersion": "^v(?<version>.+)$"
+    },
+    {
+      // Identify changes to build images and tools in commit subjects.
+      "matchFileNames": ["**/*Dockerfile*"],
+      "commitMessagePrefix": "deps(dockerfile{{#if isVulnerabilityAlert}},security{{/if}}):"
+    },
+    {
+      // Use the CI scope for workflow actions, tools, and runner labels.
+      "matchFileNames": [".github/workflows/**"],
+      "commitMessagePrefix": "deps(ci{{#if isVulnerabilityAlert}},security{{/if}}):"
+    },
+    {
+      // The Docker Engine test image tracks stable major.minor tags.
+      "matchDatasources": ["docker"],
+      "matchDepNames": ["moby/moby-bin"],
+      "allowedVersions": "/^[0-9]+\\.[0-9]+$/"
+    },
+    {
+      // Allow v2 updates until the registry build migrates from GOPATH to the v3 Go module.
+      "matchDepNames": ["distribution/distribution"],
+      "allowedVersions": "<3"
+    },
+    {
+      // Validate against the latest upstream documentation changes.
+      "matchManagers": ["github-actions"],
+      "matchDepNames": ["docker/docs"],
+      "enabled": false
+    },
+    {
+      // Pick up first-party Docker and Moby releases without the two-day cooldown.
+      "matchDepNames": ["docker/**", "moby/**"],
+      "minimumReleaseAge": null
+    },
+    {
+      // Review Docker-maintained action updates together.
+      "matchManagers": ["github-actions"],
+      "matchDepNames": ["docker/**"],
+      "groupName": "docker-actions"
+    },
+    {
+      // Show both versions in bump subjects and omit the leading v for readability.
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "commitMessageAction": "bump",
+      "commitMessageTopic": "{{{depName}}}",
+      "commitMessageExtra": "from {{{replace '^v' '' currentValue}}} to {{{replace '^v' '' newValue}}}"
+    }
+  ]
+}

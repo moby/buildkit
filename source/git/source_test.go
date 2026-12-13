@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -983,6 +986,539 @@ func testFetchByTag(t *testing.T, tag, expectedCommitSubject string, isAnnotated
 		require.Contains(t, strings.TrimSpace(string(gitLogOutput)), expectedCommitSubject)
 	}
 }
+
+func TestFetchForgedTagPeelSHA1(t *testing.T) {
+	testFetchForgedTagPeel(t, "sha1")
+}
+
+func TestFetchForgedTagPeelSHA256(t *testing.T) {
+	testFetchForgedTagPeel(t, "sha256")
+}
+
+// testFetchForgedTagPeel checks that a remote advertising a false peeled
+// commit for a tag (refs/tags/<tag>^{} in ls-remote) can not get the real tag
+// target stored under the advertised commit's cache key, and can not make
+// signature verification check the advertised commit instead of the real
+// target.
+func testFetchForgedTagPeel(t *testing.T, format string) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+	t.Parallel()
+
+	// setup returns a repo where tag peels are advertised as commit
+	// "initial" (a/v1.2.3), which contains only the file "abc".
+	setup := func(t *testing.T, tags ...string) (context.Context, *Source, gitRepoFixture, string) {
+		ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+		ctx = logProgressStreams(ctx, t)
+		gs := setupGitSource(t, t.TempDir())
+		repo := setupGitRepo(t, format)
+
+		forged := revParse(t, repo, "a/v1.2.3")
+
+		for _, tag := range tags {
+			forgeTagPeel(t, repo, tag, forged)
+		}
+		return ctx, gs, repo, forged
+	}
+
+	// snapshotCommit returns the snapshot for commit sha.
+	snapshotCommit := func(ctx context.Context, t *testing.T, gs *Source, repo gitRepoFixture, sha string) cache.ImmutableRef {
+		g, err := gs.Resolve(ctx, &GitIdentifier{Remote: repo.mainURL, Ref: sha}, nil, nil)
+		require.NoError(t, err)
+		key, _, _, _, err := g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+		require.Equal(t, sha, key)
+
+		ref, err := g.Snapshot(ctx, nil)
+		require.NoError(t, err)
+		return ref
+	}
+
+	// requireNotPoisoned checks that the snapshot for commit sha has the
+	// contents of that commit and not of the tag's real target.
+	requireNotPoisoned := func(ctx context.Context, t *testing.T, gs *Source, repo gitRepoFixture, sha string) {
+		ref := snapshotCommit(ctx, t, gs, repo, sha)
+		defer ref.Release(context.WithoutCancel(ctx))
+
+		mount, err := ref.Mount(ctx, true, nil)
+		require.NoError(t, err)
+		lm := snapshot.LocalMounter(mount)
+		dir, err := lm.Mount()
+		require.NoError(t, err)
+		defer lm.Unmount()
+
+		_, err = os.Lstat(filepath.Join(dir, "abc"))
+		require.NoError(t, err)
+		_, err = os.Lstat(filepath.Join(dir, "def"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+
+	for _, tag := range []string{"v1.2.3", "lightweight-tag"} {
+		t.Run(tag, func(t *testing.T) {
+			t.Parallel()
+			ctx, gs, repo, forged := setup(t, tag)
+
+			g, err := gs.Resolve(ctx, &GitIdentifier{Remote: repo.mainURL, Ref: tag}, nil, nil)
+			require.NoError(t, err)
+
+			// the cache key is the advertised commit, so ls-remote alone
+			// is enough for cache hits
+			key, _, _, _, err := g.CacheKey(ctx, nil, 0)
+			require.NoError(t, err)
+			require.Equal(t, forged, key)
+
+			_, err = g.Snapshot(ctx, nil)
+			require.ErrorContains(t, err, "but the remote advertised "+forged)
+
+			requireNotPoisoned(ctx, t, gs, repo, forged)
+		})
+	}
+
+	// a checksum pin on the tag must not be satisfied by a cache hit for
+	// the advertised commit
+	t.Run("pinned", func(t *testing.T) {
+		t.Parallel()
+		ctx, gs, repo, forged := setup(t, "v1.2.3", "lightweight-tag")
+
+		ref := snapshotCommit(ctx, t, gs, repo, forged)
+		defer ref.Release(context.WithoutCancel(ctx))
+
+		for _, tag := range []string{"v1.2.3", "lightweight-tag"} {
+			g, err := gs.Resolve(ctx, &GitIdentifier{Remote: repo.mainURL, Ref: tag, Checksum: revParse(t, repo, tag)}, nil, nil)
+			require.NoError(t, err)
+			_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+			require.ErrorContains(t, err, "but the remote advertised "+forged, tag)
+		}
+	})
+
+	// with KeepGitDir the cache key is the tag, so a pin on the advertised
+	// commit must not be satisfied by a cache hit for the tag
+	t.Run("keep-git-dir", func(t *testing.T) {
+		t.Parallel()
+		ctx, gs, repo, forged := setup(t, "v1.2.3")
+
+		g, err := gs.Resolve(ctx, &GitIdentifier{Remote: repo.mainURL, Ref: "v1.2.3", KeepGitDir: true}, nil, nil)
+		require.NoError(t, err)
+		ref, err := g.Snapshot(ctx, nil)
+		require.NoError(t, err)
+		defer ref.Release(context.WithoutCancel(ctx))
+
+		g, err = gs.Resolve(ctx, &GitIdentifier{Remote: repo.mainURL, Ref: "v1.2.3", KeepGitDir: true, Checksum: forged}, nil, nil)
+		require.NoError(t, err)
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.ErrorContains(t, err, "expected checksum to match "+forged)
+	})
+
+	t.Run("signature", func(t *testing.T) {
+		t.Parallel()
+		requireSignFixtures(t)
+		ctx, gs, repo, forged := setup(t, "v1.2.3")
+
+		// the advertised commit is signed by user1 gpg; v1.2.3 is a tag
+		// signed by user2 ssh pointing to a commit not signed by user1 gpg
+		fixturesRoot, err := os.OpenRoot(os.Getenv(signFixturesPathEnv))
+		require.NoError(t, err)
+		defer fixturesRoot.Close()
+		pubKey, err := fixturesRoot.ReadFile("user1.gpg.pub")
+		require.NoError(t, err)
+
+		// fetch the advertised commit into the shared repo first
+		g, err := gs.Resolve(ctx, &GitIdentifier{
+			Remote:          repo.mainURL,
+			Ref:             "a/v1.2.3",
+			VerifySignature: &GitSignatureVerifyOptions{PubKey: pubKey},
+		}, nil, nil)
+		require.NoError(t, err)
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+
+		g, err = gs.Resolve(ctx, &GitIdentifier{
+			Remote:          repo.mainURL,
+			Ref:             "v1.2.3",
+			VerifySignature: &GitSignatureVerifyOptions{PubKey: pubKey},
+		}, nil, nil)
+		require.NoError(t, err)
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.ErrorContains(t, err, "but the remote advertised "+forged)
+
+		requireNotPoisoned(ctx, t, gs, repo, forged)
+
+		// with KeepGitDir, a validly signed tag must still peel to a pin on
+		// the advertised commit
+		tagPubKey, err := fixturesRoot.ReadFile("user2.ssh.pub")
+		require.NoError(t, err)
+		g, err = gs.Resolve(ctx, &GitIdentifier{
+			Remote:          repo.mainURL,
+			Ref:             "v1.2.3",
+			KeepGitDir:      true,
+			Checksum:        forged,
+			VerifySignature: &GitSignatureVerifyOptions{PubKey: tagPubKey},
+		}, nil, nil)
+		require.NoError(t, err)
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.ErrorContains(t, err, "expected checksum to match "+forged)
+	})
+
+	// with KeepGitDir, a validly signed tag pinned to its real target passes
+	t.Run("signature-keep-git-dir", func(t *testing.T) {
+		t.Parallel()
+		requireSignFixtures(t)
+		ctx, gs, repo, _ := setup(t)
+
+		fixturesRoot, err := os.OpenRoot(os.Getenv(signFixturesPathEnv))
+		require.NoError(t, err)
+		defer fixturesRoot.Close()
+		tagPubKey, err := fixturesRoot.ReadFile("user2.ssh.pub")
+		require.NoError(t, err)
+
+		g, err := gs.Resolve(ctx, &GitIdentifier{
+			Remote:          repo.mainURL,
+			Ref:             "v1.2.3",
+			KeepGitDir:      true,
+			Checksum:        revParse(t, repo, "v1.2.3^{}"),
+			VerifySignature: &GitSignatureVerifyOptions{PubKey: tagPubKey},
+		}, nil, nil)
+		require.NoError(t, err)
+		key, _, _, _, err := g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+		require.Equal(t, revParse(t, repo, "v1.2.3")+".git#refs/tags/v1.2.3", key)
+	})
+}
+
+func TestFetchTreeTagSHA1(t *testing.T) {
+	testFetchTreeTag(t, "sha1")
+}
+
+func TestFetchTreeTagSHA256(t *testing.T) {
+	testFetchTreeTag(t, "sha256")
+}
+
+// testFetchTreeTag checks that an annotated tag pointing to a tree can be
+// built: its advertised peel is the tree, not a commit.
+func testFetchTreeTag(t *testing.T, format string) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+	t.Parallel()
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+	ctx = logProgressStreams(ctx, t)
+	gs := setupGitSource(t, t.TempDir())
+	repo := setupGitRepo(t, format)
+	runShell(t, repo.mainPath, `git tag -a -m "tree tag" tree-tag "a/v1.2.3^{tree}"`)
+	tagSha := revParse(t, repo, "tree-tag")
+	treeSha := revParse(t, repo, "tree-tag^{}")
+
+	for _, tc := range []struct {
+		id  *GitIdentifier
+		key string
+	}{
+		{&GitIdentifier{Remote: repo.mainURL, Ref: "tree-tag"}, treeSha},
+		{&GitIdentifier{Remote: repo.mainURL, Ref: "tree-tag", Checksum: tagSha}, treeSha},
+		{&GitIdentifier{Remote: repo.mainURL, Ref: "tree-tag", Checksum: treeSha}, treeSha},
+		{&GitIdentifier{Remote: repo.mainURL, Ref: "tree-tag", KeepGitDir: true, Checksum: treeSha}, tagSha + ".git#refs/tags/tree-tag"},
+	} {
+		g, err := gs.Resolve(ctx, tc.id, nil, nil)
+		require.NoError(t, err)
+		key, _, _, _, err := g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+		require.Equal(t, tc.key, key)
+		if tc.id.KeepGitDir {
+			continue // a tree can not be checked out with KeepGitDir
+		}
+
+		ref, err := g.Snapshot(ctx, nil)
+		require.NoError(t, err)
+		mount, err := ref.Mount(ctx, true, nil)
+		require.NoError(t, err)
+		lm := snapshot.LocalMounter(mount)
+		dir, err := lm.Mount()
+		require.NoError(t, err)
+		_, err = os.Lstat(filepath.Join(dir, "abc"))
+		require.NoError(t, err)
+		require.NoError(t, lm.Unmount())
+		require.NoError(t, ref.Release(context.WithoutCancel(ctx)))
+	}
+}
+
+func revParse(t *testing.T, repo gitRepoFixture, rev string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", "rev-parse", rev)
+	cmd.Dir = repo.mainPath
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	return strings.TrimSpace(string(out))
+}
+
+// forgeTagPeel makes the served repo advertise peel as the commit that tag
+// points to (refs/tags/<tag>^{}), without changing the tag itself. A Git
+// server takes the peeled value from packed-refs without checking it.
+func forgeTagPeel(t *testing.T, repo gitRepoFixture, tag, peel string) {
+	t.Helper()
+	runShell(t, repo.mainPath, "git pack-refs --all")
+
+	root, err := os.OpenRoot(repo.mainPath)
+	require.NoError(t, err)
+	defer root.Close()
+	const packedRefs = ".git/packed-refs"
+	dt, err := root.ReadFile(packedRefs)
+	require.NoError(t, err)
+	lines := strings.Split(string(dt), "\n")
+	var out []string
+	found := false
+	for i := 0; i < len(lines); i++ {
+		out = append(out, lines[i])
+		if !strings.HasSuffix(lines[i], " refs/tags/"+tag) {
+			continue
+		}
+		found = true
+		if i+1 < len(lines) && strings.HasPrefix(lines[i+1], "^") {
+			i++ // replace the existing peeled line
+		}
+		out = append(out, "^"+peel)
+	}
+	require.True(t, found, "tag %s not in packed-refs:\n%s", tag, dt)
+	require.NoError(t, root.WriteFile(packedRefs, []byte(strings.Join(out, "\n")), 0644))
+}
+
+func TestFetchShadowedRefSHA1(t *testing.T) {
+	testFetchShadowedRef(t, "sha1")
+}
+
+func TestFetchShadowedRefSHA256(t *testing.T) {
+	testFetchShadowedRef(t, "sha256")
+}
+
+// testFetchShadowedRef checks that a build checks out the object its cache key
+// names when the short ref name resolves to another ref left in the shared
+// repo by an earlier build of the same remote. The "fork" remote is a copy of
+// "upstream" with an extra commit (file f = "other") on refs/heads/other.
+func testFetchShadowedRef(t *testing.T, format string) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+	t.Parallel()
+	const gitEnv = "git -c user.name=t -c user.email=t@x "
+
+	type env struct {
+		gs                   *Source
+		root, upstream, fork string
+		commit, other        string
+		revParse             func(dir, ref string) string
+	}
+	setup := func(t *testing.T, annotated bool) env {
+		gs := setupGitSource(t, t.TempDir())
+		root := t.TempDir()
+		srv := serveGitRepo(t, root)
+		tagCmd := "git tag v1"
+		if annotated {
+			tagCmd = gitEnv + "tag -a -m rel v1"
+		}
+		runShell(t, root,
+			"git init -q -b main --object-format="+format+" upstream",
+			"cd upstream && echo good > f && git add f && GIT_COMMITTER_DATE=2002-02-02T00:00:00Z "+gitEnv+"commit -qm good && "+tagCmd,
+			gitEnv+"clone -q --bare upstream fork.git",
+			"git init -q -b main --object-format="+format+" otherwt && cd otherwt && echo other > f && git add f && GIT_COMMITTER_DATE=2001-01-01T00:00:00Z "+gitEnv+"commit -qm other && git push -q ../fork.git main:refs/heads/other",
+		)
+		revParse := func(dir, ref string) string {
+			cmd := exec.CommandContext(t.Context(), "git", "rev-parse", ref)
+			cmd.Dir = filepath.Join(root, dir)
+			out, err := cmd.Output()
+			require.NoError(t, err)
+			return strings.TrimSpace(string(out))
+		}
+		return env{
+			gs:       gs,
+			root:     root,
+			upstream: srv + "/upstream",
+			fork:     srv + "/fork.git",
+			commit:   revParse("upstream", "HEAD"),
+			other:    revParse("fork.git", "refs/heads/other"),
+			revParse: revParse,
+		}
+	}
+	// inFork runs commands in the fork remote
+	inFork := func(t *testing.T, e env, cmds ...string) {
+		runShell(t, filepath.Join(e.root, "fork.git"), cmds...)
+	}
+	// snapshot builds id and returns the snapshot dir
+	snapshot := func(t *testing.T, e env, id *GitIdentifier) string {
+		ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+		ctx = logProgressStreams(ctx, t)
+		g, err := e.gs.Resolve(ctx, id, nil, nil)
+		require.NoError(t, err)
+		_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+		require.NoError(t, err)
+		ref, err := g.Snapshot(ctx, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { ref.Release(context.WithoutCancel(ctx)) })
+		return mountRef(ctx, t, ref)
+	}
+	// read builds id and returns the contents of file f
+	read := func(t *testing.T, e env, id *GitIdentifier) string {
+		dt, err := os.ReadFile(filepath.Join(snapshot(t, e, id), "f"))
+		require.NoError(t, err)
+		return string(dt)
+	}
+
+	// The tag moves between two builds: "v1" while the tag points to the
+	// other commit, then "tags/v1" after it points back. The local
+	// refs/tags/v1 from the first build shadows tags/v1.
+	t.Run("tag-moved", func(t *testing.T) {
+		t.Parallel()
+		e := setup(t, false)
+		inFork(t, e, "git update-ref refs/tags/v1 "+e.other)
+		require.Equal(t, "other\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "v1"}))
+		inFork(t, e, "git update-ref refs/tags/v1 "+e.commit)
+		require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "tags/v1"}))
+
+		require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.upstream, Ref: e.commit}))
+		require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.upstream, Ref: "main", Checksum: e.commit}))
+	})
+
+	// As above, with a checksum pin and commit mtimes, which must come from
+	// the pinned commit.
+	t.Run("tag-moved-pinned", func(t *testing.T) {
+		t.Parallel()
+		e := setup(t, false)
+		inFork(t, e, "git update-ref refs/tags/v1 "+e.other)
+		require.Equal(t, "other\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "v1"}))
+		inFork(t, e, "git update-ref refs/tags/v1 "+e.commit)
+		dir := snapshot(t, e, &GitIdentifier{Remote: e.fork, Ref: "tags/v1", Checksum: e.commit, MTime: "commit"})
+		dt, err := os.ReadFile(filepath.Join(dir, "f"))
+		require.NoError(t, err)
+		require.Equal(t, "good\n", string(dt))
+
+		fi, err := os.Lstat(filepath.Join(dir, "f"))
+		require.NoError(t, err)
+		require.Equal(t, time.Date(2002, 2, 2, 0, 0, 0, 0, time.UTC).Unix(), fi.ModTime().Unix())
+	})
+
+	// With KeepGitDir, a short name that names the fetched object is fetched
+	// as-is, so the tag git auto-follows to the same name does not conflict.
+	// The first build is without KeepGitDir so the second misses its cache.
+	t.Run("keep-git-dir-short-name-matches", func(t *testing.T) {
+		t.Parallel()
+		e := setup(t, false)
+		require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "v1"}))
+		require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "tags/v1", KeepGitDir: true}))
+	})
+
+	// Branch v1 points to the other commit and tag v1 to the commit. Building
+	// "v1" gives the branch and leaves refs/tags/v1 pointing to it, which
+	// shadows tags/v1 in the next build.
+	for _, keep := range []bool{false, true} {
+		name := "branch-and-tag"
+		if keep {
+			name += "-keep-git-dir"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := setup(t, false)
+			inFork(t, e, "git update-ref refs/heads/v1 refs/heads/other")
+			require.Equal(t, "other\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "v1", KeepGitDir: keep}))
+			require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "tags/v1", KeepGitDir: keep}))
+
+			require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.upstream, Ref: "v1", Checksum: e.commit, KeepGitDir: keep}))
+			if !keep {
+				require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.upstream, Ref: e.commit}))
+			}
+		})
+	}
+
+	// With KeepGitDir the cache key includes the resolved ref, so builds of
+	// the same tag name share it.
+	for _, annotated := range []bool{false, true} {
+		name := "keep-git-dir-lightweight-tag"
+		if annotated {
+			name = "keep-git-dir-annotated-tag"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := setup(t, annotated)
+			tagSha := e.revParse("fork.git", "refs/tags/v1")
+			inFork(t, e, "git update-ref refs/tags/v1 refs/heads/other")
+			require.Equal(t, "other\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "v1", KeepGitDir: true}))
+			inFork(t, e, "git update-ref refs/tags/v1 "+tagSha)
+			dir := snapshot(t, e, &GitIdentifier{Remote: e.fork, Ref: "tags/v1", KeepGitDir: true})
+			dt, err := os.ReadFile(filepath.Join(dir, "f"))
+			require.NoError(t, err)
+			require.Equal(t, "good\n", string(dt))
+			if annotated {
+				// the tag is stored under the name a fresh shared repo
+				// gives it, without the stale refs/tags/v1
+				cmd := exec.CommandContext(t.Context(), "git", "for-each-ref", "--format=%(refname) %(objecttype) %(objectname)")
+				cmd.Dir = filepath.Join(dir, ".git")
+				out, err := cmd.Output()
+				require.NoError(t, err)
+				require.Equal(t, "refs/tags/tags/v1 tag "+tagSha+"\n", string(out))
+			}
+
+			require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.upstream, Ref: e.commit, KeepGitDir: true}))
+			require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.upstream, Ref: "v1", KeepGitDir: true}))
+			require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.upstream, Ref: "refs/tags/v1", KeepGitDir: true}))
+		})
+	}
+
+	// With fetch-by-commit and a checksum that names an annotated tag object
+	// already in the shared repo, the fetch is skipped and refs/tags/v1 left
+	// by an earlier build still points to the other commit.
+	t.Run("fetch-by-commit-annotated-tag-keep-git-dir", func(t *testing.T) {
+		t.Parallel()
+		e := setup(t, true)
+		tagSha := e.revParse("fork.git", "refs/tags/v1")
+		require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "v1"}))
+		inFork(t, e, "git update-ref refs/tags/v1 refs/heads/other")
+		require.Equal(t, "other\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "v1"}))
+
+		dir := snapshot(t, e, &GitIdentifier{Remote: e.fork, Ref: "refs/tags/v1", Checksum: tagSha, FetchByCommit: true, KeepGitDir: true})
+		dt, err := os.ReadFile(filepath.Join(dir, "f"))
+		require.NoError(t, err)
+		require.Equal(t, "good\n", string(dt))
+		cmd := exec.CommandContext(t.Context(), "git", "for-each-ref", "--format=%(refname) %(objecttype) %(objectname)")
+		cmd.Dir = filepath.Join(dir, ".git")
+		out, err := cmd.Output()
+		require.NoError(t, err)
+		require.Equal(t, "refs/tags/v1 tag "+tagSha+"\n", string(out))
+	})
+
+	// With fetch-by-commit, the first build of an annotated tag fetches it by
+	// the name tryRemoteFetch stored it under, so the tag git auto-follows to
+	// that name does not conflict. A short name is stored under
+	// refs/tags/refs/heads/<name>.
+	for _, ref := range []string{"refs/tags/v1", "v1"} {
+		name := "fetch-by-commit-annotated-tag-cold"
+		wantRef := "refs/tags/v1"
+		if ref == "v1" {
+			name += "-short-name"
+			wantRef = "refs/tags/refs/heads/v1"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := setup(t, true)
+			tagSha := e.revParse("fork.git", "refs/tags/v1")
+			dir := snapshot(t, e, &GitIdentifier{Remote: e.fork, Ref: ref, Checksum: tagSha, FetchByCommit: true, KeepGitDir: true})
+			dt, err := os.ReadFile(filepath.Join(dir, "f"))
+			require.NoError(t, err)
+			require.Equal(t, "good\n", string(dt))
+			cmd := exec.CommandContext(t.Context(), "git", "for-each-ref", "--format=%(refname) %(objecttype) %(objectname)")
+			cmd.Dir = filepath.Join(dir, ".git")
+			out, err := cmd.Output()
+			require.NoError(t, err)
+			require.Equal(t, wantRef+" tag "+tagSha+"\n", string(out))
+		})
+	}
+
+	// A branch and a tag with the same name alone: the short name gives the
+	// branch.
+	t.Run("branch-and-tag-same-build", func(t *testing.T) {
+		t.Parallel()
+		e := setup(t, false)
+		inFork(t, e, "git branch X main", "git tag X other")
+		require.Equal(t, "good\n", read(t, e, &GitIdentifier{Remote: e.fork, Ref: "X"}))
+	})
+}
+
 func TestFetchAnnotatedTagAfterCloneSHA1(t *testing.T) {
 	testFetchAnnotatedTagAfterClone(t, "sha1")
 }
@@ -3205,4 +3741,114 @@ func captureProgressLogs(ctx context.Context, t *testing.T) (context.Context, *p
 		}
 	}()
 	return ctx, buf
+}
+
+func TestFetchErrorUnlocksOnceSHA1(t *testing.T) {
+	testFetchErrorUnlocksOnce(t, "sha1")
+}
+
+func TestFetchErrorUnlocksOnceSHA256(t *testing.T) {
+	testFetchErrorUnlocksOnce(t, "sha256")
+}
+
+// testFetchErrorUnlocksOnce checks that a fetch failing after the fetch
+// releases the remote lock exactly once, also when another caller is waiting
+// for it.
+func testFetchErrorUnlocksOnce(t *testing.T, format string) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+	t.Parallel()
+	const timeout = time.Minute
+
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+	ctx = logProgressStreams(ctx, t)
+	gs := setupGitSource(t, t.TempDir())
+	repo := setupGitRepo(t, format)
+
+	// the proxy holds the first request once block is set, until released
+	u, err := url.Parse(repo.mainURL)
+	require.NoError(t, err)
+	repoPath := u.Path
+	u.Path = ""
+	proxy := httputil.NewSingleHostReverseProxy(u)
+	var block atomic.Bool
+	var blockOnce sync.Once
+	fetching := make(chan struct{})
+	release := make(chan struct{})
+	releaseFetch := sync.OnceFunc(func() { close(release) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if block.Load() {
+			blockOnce.Do(func() {
+				close(fetching)
+				<-release
+			})
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer releaseFetch()
+	remote := srv.URL + repoPath
+
+	// the remote advertises a false peel for the tag, so the peel check
+	// after the fetch fails
+	forged := revParse(t, repo, "a/v1.2.3")
+	forgeTagPeel(t, repo, "lightweight-tag", forged)
+
+	g, err := gs.Resolve(ctx, &GitIdentifier{Remote: remote, Ref: "lightweight-tag"}, nil, nil)
+	require.NoError(t, err)
+	_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+	require.NoError(t, err)
+	block.Store(true)
+
+	snapshotErr := make(chan error, 1)
+	wg.Go(func() {
+		_, err := g.Snapshot(ctx, nil)
+		snapshotErr <- err
+	})
+	select {
+	case <-fetching: // Snapshot holds the remote lock
+	case err := <-snapshotErr:
+		t.Fatalf("snapshot returned before fetching: %v", err)
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for the fetch")
+	}
+
+	locked := make(chan struct{})
+	go func() {
+		gs.locker.Lock(remote)
+		close(locked)
+	}()
+	unlocked := false
+	defer func() {
+		// join the goroutine, releasing the lock if the test failed early
+		select {
+		case <-locked:
+			if !unlocked {
+				gs.locker.Unlock(remote)
+			}
+		case <-time.After(timeout):
+		}
+	}()
+	// best effort: let the goroutine wait for the lock before the fetch
+	// fails. If it is not waiting yet, the test passes without covering it.
+	time.Sleep(100 * time.Millisecond)
+	releaseFetch()
+
+	select {
+	case err := <-snapshotErr:
+		require.ErrorContains(t, err, "but the remote advertised "+forged)
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for snapshot")
+	}
+	select {
+	case <-locked:
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for the lock")
+	}
+	// still held by the goroutine, so the lock must exist
+	unlocked = true
+	require.NoError(t, gs.locker.Unlock(remote))
 }

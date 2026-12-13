@@ -189,7 +189,9 @@ func (c *Controller) Close() error {
 func (c *Controller) Register(server *grpc.Server) {
 	controlapi.RegisterControlServer(server, c)
 	c.gatewayForwarder.Register(server)
-	tracev1.RegisterTraceServiceServer(server, c)
+	if c.traceForwarder != nil {
+		tracev1.RegisterTraceServiceServer(server, c)
+	}
 
 	store := &roContentStore{c.opt.ContentStore.WithFallbackNS(c.opt.ContentStore.Namespace() + "_history")}
 	contentapi.RegisterContentServer(server, contentserver.New(store))

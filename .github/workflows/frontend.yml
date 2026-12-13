@@ -25,7 +25,8 @@ env:
   GO_VERSION: "1.27"
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_TAG: "moby/buildkit:latest"
-  SCOUT_VERSION: "1.20.2"
+  # renovate: datasource=github-releases depName=docker/scout-cli
+  SCOUT_VERSION: "1.30.0"
   IMAGE_NAME: "docker/dockerfile-upstream"
 
 jobs:
@@ -125,7 +126,7 @@ jobs:
             core.setOutput('includes', JSON.stringify(matrix));
 
   image:
-    uses: docker/github-builder/.github/workflows/bake.yml@a31d2311da4d55e21b978c1c52bab82ba97d51ee # v1.19.0
+    uses: docker/github-builder/.github/workflows/bake.yml@484676bccc2a2e573625b1b506d935e1224ee334 # v1.21.0
     needs:
       - prepare
       - test
@@ -137,7 +138,7 @@ jobs:
       contents: read # same as global permission
       id-token: write # for signing attestations, cache entries and logging in to Docker Hub with GitHub OIDC
     with:
-      runner: ubuntu-26.04
+      runner: ubuntu-26.04 # renovate: datasource=github-runners
       buildkit-proxy-network: true
       target: frontend-image-cross
       cache: true
@@ -192,6 +193,7 @@ jobs:
     if: ${{ github.repository == 'moby/buildkit' && github.ref == 'refs/heads/master' }}
     permissions:
       contents: read # same as global permission
+      id-token: write # for logging in to Docker Hub with GitHub OIDC
       security-events: write # required to write sarif report
     needs:
       - image
@@ -206,12 +208,12 @@ jobs:
         name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       -
-        # FIXME: switch to OIDC once Scout supports it
         name: Login to DockerHub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERFILE_OIDC_CONNECTIONID }}
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: docker
       -
         name: Scout
         id: scout
@@ -226,7 +228,7 @@ jobs:
           jq . ${{ steps.scout.outputs.result-file }}
       -
         name: Upload SARIF report
-        uses: github/codeql-action/upload-sarif@1fc58d04a4d4374f921bdac573c3811c240f9c26 # v4.39.2
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: ${{ steps.scout.outputs.result-file }}
 
@@ -234,8 +236,7 @@ jobs:
     runs-on: ubuntu-26.04
     if: startsWith(github.ref, 'refs/tags/dockerfile')
     permissions:
-      # required to create GitHub release
-      contents: write
+      contents: write # required to create GitHub release
     needs:
       - prepare
       - test
@@ -243,7 +244,7 @@ jobs:
     steps:
       -
         name: GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

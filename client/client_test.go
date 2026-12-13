@@ -59,6 +59,7 @@ var allTests = []func(t *testing.T, sb integration.Sandbox){
 	testCallDiskUsage,
 
 	// client_exec_test.go
+	testExecNegativeMountInput,
 	testCgroupParent,
 	testLinuxResources,
 	testPassthroughOp,
@@ -162,9 +163,11 @@ var allTests = []func(t *testing.T, sb integration.Sandbox){
 	// client_git_source_test.go
 	testGitBundleRoundTrip,
 	testGitBundleRoundTripRegistry,
+	testGitBundleTagOffline,
 	testGitResolveMutatedSource,
 	testGitResolveCacheAfterFailure,
 	testGitResolveSourceMetadata,
+	testGitResolveSourceMetadataAuth,
 
 	// client_http_source_test.go
 	testBuildHTTPSource,
