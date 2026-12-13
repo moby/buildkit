@@ -1065,6 +1065,119 @@ func testUncompressedS3CacheImportExport(t *testing.T, sb integration.Sandbox) {
 	requireS3CacheCompression(t, sb, newS3TestClient(opts, s3Addr), exAttrs, compression.Uncompressed)
 }
 
+// testS3CacheExportMergeOfLazyRefs checks that a merge run on inputs imported
+// from a remote cache, whose blobs are therefore still lazy, is exported with
+// a result. Without one, the next build importing that cache has to run the
+// merge again.
+func testS3CacheExportMergeOfLazyRefs(t *testing.T, sb integration.Sandbox) {
+	integration.SkipOnPlatform(t, "windows")
+	workers.CheckFeatureCompat(t, sb,
+		workers.FeatureCacheExport,
+		workers.FeatureCacheImport,
+		workers.FeatureCacheBackendS3,
+		workers.FeatureMergeDiff,
+	)
+
+	opts := helpers.MinioOpts{
+		Region:          "us-east-1",
+		AccessKeyID:     "minioadmin",
+		SecretAccessKey: "minioadmin",
+	}
+
+	s3Addr, s3Bucket, cleanup, err := helpers.NewMinioServer(t, sb, opts)
+	require.NoError(t, err)
+	defer cleanup()
+
+	c, err := New(sb.Context(), sb.Address())
+	require.NoError(t, err)
+	defer c.Close()
+
+	cacheAttrs := func(name string) map[string]string {
+		attrs := s3CacheAttrs(opts, s3Addr, s3Bucket)
+		attrs["prefix"] = "cache/"
+		attrs["manifests_prefix"] = "manifests/"
+		attrs["blobs_prefix"] = "blobs/"
+		attrs["name"] = name
+		return attrs
+	}
+	exportAttrs := func(name string) map[string]string {
+		attrs := cacheAttrs(name)
+		attrs["mode"] = "max"
+		return attrs
+	}
+
+	// The cache isn't given results of records without inputs, so the merge
+	// inputs taken from the cache copy from another vertex. base has two
+	// layers, so that a lazy blob also sits below another lazy blob.
+	src := llb.Scratch().File(llb.Mkfile("/foo", 0644, []byte(identity.NewID())))
+	base := llb.Scratch().File(llb.Copy(src, "/foo", "/base")).File(llb.Mkfile("/base2", 0644, nil))
+	diff := llb.Scratch().File(llb.Copy(src, "/foo", "/diff"))
+
+	// The seed cache holds base and diff but none of the merges under test:
+	// merging them in the other order gives the merge a different cache key.
+	def, err := llb.Merge([]llb.State{diff, base}).Marshal(sb.Context())
+	require.NoError(t, err)
+	_, err = c.Solve(sb.Context(), def, SolveOpt{
+		CacheExports: []CacheOptionsEntry{{Type: "s3", Attrs: exportAttrs("seed")}},
+	}, nil)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		top  llb.State
+	}{
+		// imported like base, so the whole chain of the merge is lazy
+		{name: "lazy", top: diff},
+		// built by the solve, on top of the lazy layers of base
+		{name: "local", top: llb.Scratch().File(llb.Mkfile("/local", 0644, []byte(identity.NewID())))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkAllReleasable(t, c, sb, true)
+
+			// Merging doesn't pull the blobs of its inputs, so base stays lazy.
+			// The image export runs before the cache export and creates the
+			// blob of a local top layer, so that the cache export looks up
+			// compression variants of the lazy layers below it. Allowing an
+			// incomplete image keeps storing the image from pulling them.
+			def, err := llb.Merge([]llb.State{base, tc.top}).Marshal(sb.Context())
+			require.NoError(t, err)
+			_, err = c.Solve(sb.Context(), def, SolveOpt{
+				Exports: []ExportEntry{{
+					Type: ExporterImage,
+					Attrs: map[string]string{
+						"name":                                   "buildkit/testmergeoflazyrefs:" + tc.name,
+						"unsafe-internal-store-allow-incomplete": "true",
+					},
+				}},
+				CacheImports: []CacheOptionsEntry{{Type: "s3", Attrs: cacheAttrs("seed")}},
+				CacheExports: []CacheOptionsEntry{{Type: "s3", Attrs: exportAttrs(tc.name)}},
+			}, nil)
+			require.NoError(t, err)
+
+			attrs := cacheAttrs(tc.name)
+			dt := getS3Object(t, sb, newS3TestClient(opts, s3Addr), attrs["bucket"], attrs["prefix"]+attrs["manifests_prefix"]+attrs["name"])
+			var config cacheimporttypes.CacheConfig
+			require.NoError(t, json.Unmarshal(dt, &config))
+
+			// the merge is the only record with two inputs
+			var merges int
+			for _, rec := range config.Records {
+				if len(rec.Inputs) != 2 {
+					continue
+				}
+				merges++
+				require.Len(t, rec.Results, 1, "merge record exported without a result")
+				var chainLen int
+				for i := rec.Results[0].LayerIndex; i >= 0; i = config.Layers[i].ParentIndex {
+					chainLen++
+				}
+				require.Equal(t, 3, chainLen, "merge result should reference the layers of both inputs")
+			}
+			require.Equal(t, 1, merges)
+		})
+	}
+}
+
 // s3CacheAttrs returns the attributes of an s3 cache import or export entry
 // pointing at the minio server started with opts.
 func s3CacheAttrs(opts helpers.MinioOpts, addr, bucket string) map[string]string {
