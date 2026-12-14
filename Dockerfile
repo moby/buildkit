@@ -32,7 +32,7 @@ ARG NERDCTL_VERSION=v2.4.3
 # renovate: datasource=github-tags depName=containers/dnsname
 ARG DNSNAME_VERSION=v1.3.1
 # renovate: datasource=github-releases depName=dragonflyoss/nydus
-ARG NYDUS_VERSION=v2.4.6
+ARG NYDUS_VERSION=v2.4.7
 # renovate: datasource=docker depName=pgsty/silo versioning=regex:^RELEASE\.(?<major>\d{4})-(?<minor>\d{2})-(?<patch>\d{2})T00-00-00Z$
 ARG SILO_VERSION=RELEASE.2026-11-12T00-00-00Z
 # renovate: datasource=npm depName=azurite
