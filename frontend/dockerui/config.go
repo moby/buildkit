@@ -467,11 +467,15 @@ func (bc *Client) MainContext(ctx context.Context, opts ...llb.LocalOption) (*ll
 		sessionID = v
 	}
 
+	name := "load build context"
+	if bc.dockerignoreName != "" {
+		name += " using " + bc.dockerignoreName
+	}
 	opts = append([]llb.LocalOption{
 		llb.SessionID(sessionID),
 		llb.ExcludePatterns(excludes),
 		llb.SharedKeyHint(bctx.contextLocalName),
-		WithInternalName("load build context"),
+		WithInternalName(name),
 	}, opts...)
 
 	st := llb.Local(bctx.contextLocalName, opts...)
@@ -579,7 +583,9 @@ func (bc *Client) dockerIgnorePatterns(ctx context.Context, bctx *buildContext) 
 			dt = []byte{}
 		}
 		bc.dockerignore = dt
-		bc.dockerignoreName = DefaultDockerignoreName
+		if err == nil {
+			bc.dockerignoreName = DefaultDockerignoreName
+		}
 	}
 	var err error
 	var excludes []string
