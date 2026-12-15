@@ -2712,3 +2712,151 @@ func testStargzLazyRegistryCacheImportExport(t *testing.T, sb integration.Sandbo
 
 	ensurePruneAll(t, c, sb)
 }
+
+// testSkippedVertexStatus checks that steps that never ran, and were not
+// loaded from cache, are reported as skipped when a later step fails to
+// compute its cache key.
+// https://github.com/moby/buildkit/issues/5644
+func testSkippedVertexStatus(t *testing.T, sb integration.Sandbox) {
+	integration.SkipOnPlatform(t, "windows")
+	c, err := New(sb.Context(), sb.Address())
+	require.NoError(t, err)
+	defer c.Close()
+
+	source, err := fsutil.NewFS(t.TempDir())
+	require.NoError(t, err)
+
+	type solveResult struct {
+		vtxs map[string]Vertex // last status update of every vertex by name
+		logs map[string]string // log output of every vertex by name
+	}
+	solve := func(t *testing.T, st llb.State) (solveResult, error) {
+		def, err := st.Marshal(sb.Context())
+		require.NoError(t, err)
+
+		ch := make(chan *SolveStatus)
+		res := solveResult{vtxs: map[string]Vertex{}, logs: map[string]string{}}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			names := map[digest.Digest]string{}
+			for s := range ch {
+				for _, v := range s.Vertexes {
+					names[v.Digest] = v.Name
+					res.vtxs[v.Name] = *v
+				}
+				for _, l := range s.Logs {
+					res.logs[names[l.Vertex]] += string(l.Data)
+				}
+			}
+		}()
+		_, err = c.Solve(sb.Context(), def, SolveOpt{
+			LocalMounts: map[string]fsutil.FS{
+				"source": source,
+			},
+		}, ch)
+		<-done
+		return res, err
+	}
+	copyMissing := llb.Copy(llb.Local("source"), "/missing", "/missing")
+
+	requireSkipped := func(t *testing.T, vtxs map[string]Vertex, name string) {
+		require.Contains(t, vtxs, name)
+		v := vtxs[name]
+		require.True(t, v.Skipped, "not reported as skipped: %+v", v)
+		// Cached is kept for clients that don't know about Skipped.
+		require.True(t, v.Cached, "skipped step not reported as cached: %+v", v)
+		require.NotNil(t, v.Completed)
+		require.Empty(t, v.Error)
+	}
+	requireCached := func(t *testing.T, vtxs map[string]Vertex, name string) {
+		require.Contains(t, vtxs, name)
+		v := vtxs[name]
+		require.True(t, v.Cached, "not reported as cached: %+v", v)
+		require.False(t, v.Skipped, "cache hit reported as skipped: %+v", v)
+		require.NotNil(t, v.Completed)
+		require.Empty(t, v.Error)
+	}
+
+	t.Run("no cache", func(t *testing.T) {
+		// The slow step is still running, or not started yet, when the copy
+		// fails, so the step after it never starts.
+		runName := "uncached run " + identity.NewID()
+		st := llb.Image("busybox:latest").
+			Run(llb.Shlexf("sh -c 'sleep 60; echo %s'", identity.NewID())).
+			Run(llb.Shlexf("echo %s", identity.NewID()), llb.WithCustomName(runName)).Root().
+			File(copyMissing)
+		res, err := solve(t, st)
+		require.ErrorContains(t, err, `"/missing": not found`)
+		requireSkipped(t, res.vtxs, runName)
+	})
+
+	t.Run("loaded", func(t *testing.T) {
+		// A cached step that a running step depends on is loaded from cache,
+		// so it is reported as cached, not skipped.
+		cachedName := "cached run " + identity.NewID()
+		slowName := "slow run " + identity.NewID()
+		skippedName := "skipped run " + identity.NewID()
+		cached := llb.Image("busybox:latest").
+			Run(llb.Shlexf("echo %s", identity.NewID()), llb.WithCustomName(cachedName)).Root()
+		_, err := solve(t, cached)
+		require.NoError(t, err)
+
+		// The copy source waits until the slow step runs, so the copy fails
+		// while the slow step is running.
+		sync := llb.AddMount("/sync", llb.Scratch(), llb.AsPersistentCacheDir("skipped-sync-"+identity.NewID(), llb.CacheMountShared))
+		copySource := llb.Image("busybox:latest").
+			Run(llb.Shlexf("sh -c 'for i in $(seq 600); do [ -f /sync/started ] && break; sleep 0.1; done; [ -f /sync/started ] && echo %s'", identity.NewID()), sync).Root()
+		st := cached.
+			Run(llb.Shlexf("sh -c 'touch /sync/started; sleep 60; echo %s'", identity.NewID()), sync, llb.WithCustomName(slowName)).Root().
+			Run(llb.Shlexf("echo %s", identity.NewID()), llb.WithCustomName(skippedName)).Root().
+			File(llb.Copy(copySource, "/missing", "/missing"))
+		res, err := solve(t, st)
+		require.ErrorContains(t, err, `"/missing": not found`)
+
+		requireCached(t, res.vtxs, cachedName)
+		require.Contains(t, res.vtxs, slowName)
+		slow := res.vtxs[slowName]
+		require.False(t, slow.Skipped, "running step reported as skipped: %+v", slow)
+		require.True(t, strings.HasSuffix(slow.Error, context.Canceled.Error()), "running step not canceled: %+v", slow)
+		requireSkipped(t, res.vtxs, skippedName)
+	})
+
+	t.Run("merged", func(t *testing.T) {
+		// Two steps that differ only in a proxy setting have the same cache key,
+		// so the solver runs one and gives its result to both. The copy reads
+		// the shared result, so neither step is skipped.
+		// Load the image first. Otherwise both steps can start running
+		// before they are merged, and the merged-away one is canceled.
+		_, err := solve(t, llb.Image("busybox:latest").Run(llb.Shlex("true")).Root())
+		require.NoError(t, err)
+		for attempt := range 5 {
+			id := identity.NewID()
+			name1 := "merge run 1 " + id
+			name2 := "merge run 2 " + id
+			run := llb.Shlexf("sh -c 'sleep 1; echo %s'", id)
+			st1 := llb.Image("busybox:latest").Run(run, llb.WithCustomName(name1)).Root()
+			st2 := llb.Image("busybox:latest").Run(run, llb.WithCustomName(name2), llb.WithProxy(llb.ProxyEnv{HTTPProxy: "http://proxy.invalid"})).Root()
+			res, err := solve(t, st1.File(llb.Copy(st2, "/missing", "/missing")))
+			// the copy failed on the content of a result
+			require.ErrorContains(t, err, `"/missing": not found`)
+
+			// Only one of the steps ran when they were merged.
+			ran1 := strings.Contains(res.logs[name1], id)
+			ran2 := strings.Contains(res.logs[name2], id)
+			if ran1 == ran2 {
+				t.Logf("attempt %d: steps not merged (ran: %v, %v)", attempt, ran1, ran2)
+				continue
+			}
+			for _, name := range []string{name1, name2} {
+				require.Contains(t, res.vtxs, name)
+				v := res.vtxs[name]
+				require.False(t, v.Skipped, "merged step reported as skipped: %+v", v)
+				require.NotNil(t, v.Completed)
+				require.Empty(t, v.Error)
+			}
+			return
+		}
+		require.Fail(t, "steps were never merged")
+	})
+}

@@ -16,6 +16,7 @@ type vtxInfo struct {
 	cached    bool
 	completed bool
 	from      bool
+	skipped   bool
 	name      string
 }
 
@@ -35,6 +36,9 @@ func tailVTXInfo(metricsCh <-chan *client.SolveStatus) map[digest.Digest]*vtxInf
 			}
 			if vtx.Cached {
 				vtxMap[vtx.Digest].cached = true
+			}
+			if vtx.Skipped {
+				vtxMap[vtx.Digest].skipped = true
 			}
 			if vtx.Completed != nil {
 				vtxMap[vtx.Digest].completed = true
@@ -70,19 +74,24 @@ func outputCacheMetrics(out *os.File, startTime time.Time, vtxMap map[digest.Dig
 			continue
 		}
 		metrics.UserTotal++
-		metrics.UserCacheable++
-		if vtx.cached {
-			metrics.UserCached++
-		} else if !vtx.from {
-			metrics.Miss++
-			fmt.Fprintf(out, "cache miss: %s\n", vtx.name)
-		}
 		if vtx.completed {
 			metrics.UserCompleted++
 		}
 		if vtx.from {
 			metrics.From++
-			metrics.UserCacheable--
+		}
+		// skipped vertices are neither cache hits nor misses
+		if vtx.skipped {
+			continue
+		}
+		if !vtx.from {
+			metrics.UserCacheable++
+		}
+		if vtx.cached {
+			metrics.UserCached++
+		} else if !vtx.from {
+			metrics.Miss++
+			fmt.Fprintf(out, "cache miss: %s\n", vtx.name)
 		}
 	}
 	dt, _ := json.Marshal(metrics)

@@ -102,7 +102,8 @@ func (s *StatusSummary) Update(st *client.SolveStatus) {
 		if !ok {
 			s.NumTotalSteps++
 		}
-		if vertex.Cached && state&statusFlagCached == 0 {
+		// skipped vertices are also cached for old clients
+		if vertex.Cached && !vertex.Skipped && state&statusFlagCached == 0 {
 			s.NumCachedSteps++
 			state |= statusFlagCached
 		}
