@@ -49,7 +49,7 @@ type QueueOpt struct {
 }
 
 type Queue struct {
-	// mu protects active, refs and deleted maps
+	// mu protects active, finalizers, refs and deleted maps
 	mu            sync.Mutex
 	initOnce      sync.Once
 	opt           QueueOpt
@@ -583,6 +583,27 @@ func (h *Queue) Finalize(ctx context.Context, ref string) error {
 	}
 	f.trigger()
 	<-f.done
+	return nil
+}
+
+// FinalizeAll triggers pending trace writes after the last solve has returned.
+// The writers need the queue lock to update their records.
+func (h *Queue) FinalizeAll(ctx context.Context) error {
+	h.mu.Lock()
+	pending := make([]<-chan struct{}, 0, len(h.finalizers))
+	for _, f := range h.finalizers {
+		f.trigger()
+		pending = append(pending, f.done)
+	}
+	h.mu.Unlock()
+
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
 	return nil
 }
 
