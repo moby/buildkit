@@ -92,6 +92,104 @@ Dockerfile
 	require.Equal(t, "bay-contents", string(dt))
 }
 
+func testDockerignoreStrict(t *testing.T, sb integration.Sandbox) {
+	integration.SkipOnPlatform(t, "windows")
+	f := getFrontend(t, sb)
+	c, err := client.New(sb.Context(), sb.Address())
+	require.NoError(t, err)
+	defer c.Close()
+
+	dir := integration.Tmpdir(t,
+		fstest.CreateFile("keep", []byte("keep"), 0600),
+		fstest.CreateFile("private", []byte("private"), 0600),
+		fstest.CreateFile("repo.rules", []byte("private\n"), 0600),
+		fstest.Symlink("repo.rules", ".dockerignore"),
+	)
+	filtered, err := fsutil.NewFilterFS(dir, &fsutil.FilterOpt{ExcludePatterns: []string{"*.rules"}})
+	require.NoError(t, err)
+	df := integration.Tmpdir(t,
+		fstest.CreateFile("Dockerfile", []byte("FROM scratch\nCOPY . /\n"), 0600),
+		fstest.CreateFile("Override", []byte("FROM scratch\nCOPY . /\n"), 0600),
+		fstest.CreateFile("Override.dockerignore", []byte("private\n"), 0600),
+		fstest.CreateFile("Named", []byte("FROM scratch\nCOPY --from=extra . /\n"), 0600),
+	)
+	for _, tt := range []struct {
+		name        string
+		filename    string
+		context     fsutil.FS
+		caps        string
+		wantErr     bool
+		wantPrivate bool
+	}{
+		{
+			name:     "missing",
+			filename: "Dockerfile",
+			context:  integration.Tmpdir(t, fstest.CreateFile("keep", []byte("keep"), 0600)),
+			caps:     "moby.buildkit.frontend.dockerignore.strict+forward",
+		},
+		{
+			name:     "valid symlink",
+			filename: "Dockerfile",
+			context:  dir,
+			caps:     "moby.buildkit.frontend.dockerignore.strict+forward",
+		},
+		{
+			name:     "excluded target",
+			filename: "Dockerfile",
+			context:  filtered,
+			caps:     "moby.buildkit.frontend.dockerignore.strict+forward",
+			wantErr:  true,
+		},
+		{
+			name:     "Dockerfile override",
+			filename: "Override",
+			context:  filtered,
+			caps:     "moby.buildkit.frontend.dockerignore.strict+forward",
+		},
+		{
+			name:     "named context",
+			filename: "Named",
+			context:  df,
+			caps:     "moby.buildkit.frontend.contexts+forward,moby.buildkit.frontend.dockerignore.strict+forward",
+			wantErr:  true,
+		},
+		{
+			name:        "legacy",
+			filename:    "Dockerfile",
+			context:     filtered,
+			wantPrivate: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dest := t.TempDir()
+			_, err := f.Solve(sb.Context(), c, client.SolveOpt{
+				FrontendAttrs: map[string]string{
+					"frontend.caps": tt.caps,
+					"filename":      tt.filename,
+					"context:extra": "local:extra",
+				},
+				LocalMounts: map[string]fsutil.FS{
+					dockerui.DefaultLocalNameDockerfile: df,
+					dockerui.DefaultLocalNameContext:    tt.context,
+					"extra":                             filtered,
+				},
+				Exports: []client.ExportEntry{{Type: client.ExporterLocal, OutputDir: dest}},
+			}, nil)
+			if tt.wantErr {
+				require.ErrorContains(t, err, `failed to read .dockerignore symlink to "repo.rules"`)
+				return
+			}
+			require.NoError(t, err)
+			require.FileExists(t, filepath.Join(dest, "keep"))
+			if tt.wantPrivate {
+				require.FileExists(t, filepath.Join(dest, "private"))
+			} else {
+				require.NoFileExists(t, filepath.Join(dest, "private"))
+			}
+		})
+	}
+}
+
 func testDockerignoreInvalid(t *testing.T, sb integration.Sandbox) {
 	f := getFrontend(t, sb)
 

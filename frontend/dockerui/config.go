@@ -94,9 +94,10 @@ type Client struct {
 	bopts            client.BuildOpts
 	localsSessionIDs map[string]string
 
-	dockerignore     []byte
-	dockerignoreMu   sync.Mutex
-	dockerignoreName string
+	dockerignore       []byte
+	dockerignoreMu     sync.Mutex
+	dockerignoreName   string
+	dockerignoreStrict bool
 }
 
 type SBOM struct {
@@ -162,6 +163,12 @@ func (bc *Client) GatewayClient() client.Client {
 
 func (bc *Client) init() error {
 	opts := bc.bopts.Opts
+	for c := range strings.SplitSeq(opts["frontend.caps"], ",") {
+		if name, _, _ := strings.Cut(c, "+"); name == "moby.buildkit.frontend.dockerignore.strict" {
+			bc.dockerignoreStrict = true
+			break
+		}
+	}
 
 	var defaultBuildPlatform ocispecs.Platform
 	if workers := bc.bopts.Workers; len(workers) > 0 && len(workers[0].Platforms) > 0 {
@@ -560,6 +567,7 @@ func (bc *Client) dockerIgnorePatterns(ctx context.Context, bctx *buildContext) 
 			return nil, err
 		}
 		res, err := bc.client.Solve(ctx, client.SolveRequest{
+			Evaluate:   bc.dockerignoreStrict,
 			Definition: def.ToPB(),
 		})
 		if err != nil {
@@ -569,10 +577,8 @@ func (bc *Client) dockerIgnorePatterns(ctx context.Context, bctx *buildContext) 
 		if err != nil {
 			return nil, err
 		}
-		// a missing ignore file is not an error, but an oversized one must
-		// not be silently skipped
-		dt, err := ReadFile(ctx, ref, DefaultDockerignoreName)
-		if isFileTooLarge(err) {
+		dt, err := bc.readDockerignore(ctx, ref)
+		if err != nil {
 			return nil, err
 		}
 		if dt == nil {
@@ -590,4 +596,31 @@ func (bc *Client) dockerIgnorePatterns(ctx context.Context, bctx *buildContext) 
 		}
 	}
 	return excludes, nil
+}
+
+func (bc *Client) readDockerignore(ctx context.Context, ref client.Reference) ([]byte, error) {
+	dt, err := ReadFile(ctx, ref, DefaultDockerignoreName)
+	if err == nil || isFileTooLarge(err) {
+		return dt, err
+	}
+	if !bc.dockerignoreStrict {
+		return nil, nil
+	}
+
+	// Both ReadFile and StatFile follow symlinks. Check the directory entry
+	// to distinguish an absent ignore file from a dangling link.
+	entries, dirErr := ref.ReadDir(ctx, client.ReadDirRequest{
+		Path:           "/",
+		IncludePattern: DefaultDockerignoreName,
+	})
+	if dirErr != nil {
+		return nil, errors.Wrap(dirErr, "failed to check for .dockerignore")
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	if target := entries[0].Linkname; target != "" {
+		return nil, errors.Errorf("failed to read .dockerignore symlink to %q: %v", target, err)
+	}
+	return nil, errors.Wrap(err, "failed to read .dockerignore")
 }

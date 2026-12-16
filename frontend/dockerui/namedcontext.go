@@ -252,10 +252,8 @@ func (nc *NamedContext) load(ctx context.Context, count int) (*llb.State, *docke
 		}
 		var excludes []string
 		if !opt.NoDockerignore {
-			// a missing ignore file is not an error, but an oversized one
-			// must not be silently skipped
-			dt, err := ReadFile(ctx, ref, DefaultDockerignoreName)
-			if isFileTooLarge(err) {
+			dt, err := nc.bc.readDockerignore(ctx, ref)
+			if err != nil {
 				return nil, nil, err
 			}
 			if len(dt) != 0 {
