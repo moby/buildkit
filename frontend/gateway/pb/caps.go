@@ -69,6 +69,9 @@ const (
 	// CapGatewayWarnings is the capability to log warnings from frontend
 	CapGatewayWarnings apicaps.CapID = "gateway.warnings"
 
+	// CapGatewayLog lets a frontend report a step in build progress.
+	CapGatewayLog apicaps.CapID = "gateway.log"
+
 	// CapAttestations is the capability to indicate that attestation
 	// references will be attached to results
 	CapAttestations apicaps.CapID = "reference.attestations"
@@ -242,6 +245,13 @@ func init() {
 	Caps.Init(apicaps.Cap{
 		ID:      CapGatewayWarnings,
 		Name:    "logging warnings",
+		Enabled: true,
+		Status:  apicaps.CapStatusExperimental,
+	})
+
+	Caps.Init(apicaps.Cap{
+		ID:      CapGatewayLog,
+		Name:    "frontend progress logs",
 		Enabled: true,
 		Status:  apicaps.CapStatusExperimental,
 	})

@@ -36,6 +36,7 @@ const (
 	LLBBridge_ReadDirContainer_FullMethodName   = "/moby.buildkit.v1.frontend.LLBBridge/ReadDirContainer"
 	LLBBridge_StatFileContainer_FullMethodName  = "/moby.buildkit.v1.frontend.LLBBridge/StatFileContainer"
 	LLBBridge_Warn_FullMethodName               = "/moby.buildkit.v1.frontend.LLBBridge/Warn"
+	LLBBridge_Log_FullMethodName                = "/moby.buildkit.v1.frontend.LLBBridge/Log"
 )
 
 // LLBBridgeClient is the client API for LLBBridge service.
@@ -69,6 +70,8 @@ type LLBBridgeClient interface {
 	StatFileContainer(ctx context.Context, in *StatFileRequest, opts ...grpc.CallOption) (*StatFileResponse, error)
 	// apicaps:CapGatewayWarnings
 	Warn(ctx context.Context, in *WarnRequest, opts ...grpc.CallOption) (*WarnResponse, error)
+	// apicaps:CapGatewayLog
+	Log(ctx context.Context, in *LogRequest, opts ...grpc.CallOption) (*LogResponse, error)
 }
 
 type lLBBridgeClient struct {
@@ -252,6 +255,16 @@ func (c *lLBBridgeClient) Warn(ctx context.Context, in *WarnRequest, opts ...grp
 	return out, nil
 }
 
+func (c *lLBBridgeClient) Log(ctx context.Context, in *LogRequest, opts ...grpc.CallOption) (*LogResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LogResponse)
+	err := c.cc.Invoke(ctx, LLBBridge_Log_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // LLBBridgeServer is the server API for LLBBridge service.
 // All implementations should embed UnimplementedLLBBridgeServer
 // for forward compatibility.
@@ -283,6 +296,8 @@ type LLBBridgeServer interface {
 	StatFileContainer(context.Context, *StatFileRequest) (*StatFileResponse, error)
 	// apicaps:CapGatewayWarnings
 	Warn(context.Context, *WarnRequest) (*WarnResponse, error)
+	// apicaps:CapGatewayLog
+	Log(context.Context, *LogRequest) (*LogResponse, error)
 }
 
 // UnimplementedLLBBridgeServer should be embedded to have
@@ -342,6 +357,9 @@ func (UnimplementedLLBBridgeServer) StatFileContainer(context.Context, *StatFile
 }
 func (UnimplementedLLBBridgeServer) Warn(context.Context, *WarnRequest) (*WarnResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Warn not implemented")
+}
+func (UnimplementedLLBBridgeServer) Log(context.Context, *LogRequest) (*LogResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Log not implemented")
 }
 func (UnimplementedLLBBridgeServer) testEmbeddedByValue() {}
 
@@ -658,6 +676,24 @@ func _LLBBridge_Warn_Handler(srv interface{}, ctx context.Context, dec func(inte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _LLBBridge_Log_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LogRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LLBBridgeServer).Log(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LLBBridge_Log_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LLBBridgeServer).Log(ctx, req.(*LogRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // LLBBridge_ServiceDesc is the grpc.ServiceDesc for LLBBridge service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -728,6 +764,10 @@ var LLBBridge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Warn",
 			Handler:    _LLBBridge_Warn_Handler,
+		},
+		{
+			MethodName: "Log",
+			Handler:    _LLBBridge_Log_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
