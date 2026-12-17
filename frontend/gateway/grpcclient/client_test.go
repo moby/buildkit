@@ -7,11 +7,38 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moby/buildkit/client/llb/sourceresolver"
 	pb "github.com/moby/buildkit/frontend/gateway/pb"
+	opspb "github.com/moby/buildkit/solver/pb"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 )
+
+func TestResolveImageConfigPreservesResolveMode(t *testing.T) {
+	for _, mode := range []string{opspb.AttrImageResolveModePreferLocal, opspb.AttrImageResolveModeForcePull} {
+		t.Run(mode, func(t *testing.T) {
+			bridge := &resolveSourceMetaClient{}
+			client := &grpcClient{client: bridge, caps: pb.Caps.CapSet(pb.Caps.All())}
+			_, _, _, err := client.ResolveImageConfig(t.Context(), "docker.io/library/alpine:latest", sourceresolver.Opt{
+				ImageOpt: &sourceresolver.ResolveImageOpt{ResolveMode: mode},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, bridge.request)
+			require.Equal(t, mode, bridge.request.ResolveMode)
+		})
+	}
+}
+
+type resolveSourceMetaClient struct {
+	pb.LLBBridgeClient
+	request *pb.ResolveSourceMetaRequest
+}
+
+func (c *resolveSourceMetaClient) ResolveSourceMeta(_ context.Context, req *pb.ResolveSourceMetaRequest, _ ...grpc.CallOption) (*pb.ResolveSourceMetaResponse, error) {
+	c.request = req
+	return &pb.ResolveSourceMetaResponse{Source: req.Source, Image: &pb.ResolveSourceImageResponse{}}, nil
+}
 
 // blockedSendStream is an ExecProcess stream whose Send waits for flow-control
 // credit that never arrives until release is closed, while Recv keeps
