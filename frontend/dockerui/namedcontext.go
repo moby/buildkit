@@ -263,6 +263,7 @@ func (nc *NamedContext) load(ctx context.Context, count int) (*llb.State, *docke
 				if err != nil {
 					return nil, nil, errors.Wrapf(err, "failed parsing %s", DefaultDockerignoreName)
 				}
+				nc.bc.logDockerignore(ctx, ref, DefaultDockerignoreName, nc.nameWithPlatform, excludes)
 			}
 		}
 

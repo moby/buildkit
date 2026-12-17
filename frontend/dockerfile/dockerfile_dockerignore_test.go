@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,9 +12,11 @@ import (
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/frontend/dockerui"
 	"github.com/moby/buildkit/util/testutil/integration"
+	digest "github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"github.com/tonistiigi/fsutil"
+	"golang.org/x/sync/errgroup"
 )
 
 func testDockerignore(t *testing.T, sb integration.Sandbox) {
@@ -90,6 +93,104 @@ Dockerfile
 	dt, err = os.ReadFile(filepath.Join(destDir, "bay"))
 	require.NoError(t, err)
 	require.Equal(t, "bay-contents", string(dt))
+}
+
+func testDockerignoreProgress(t *testing.T, sb integration.Sandbox) {
+	integration.SkipOnPlatform(t, "windows")
+	if sb.DockerAddress() != "" {
+		t.Skip("requires a daemon with frontend logging support")
+	}
+	f := getFrontend(t, sb)
+	c, err := client.New(sb.Context(), sb.Address())
+	require.NoError(t, err)
+	defer c.Close()
+
+	dockerfile := []byte("FROM scratch\nCOPY . /src/\nCOPY --from=assets . /assets/\n")
+	dir := integration.Tmpdir(t,
+		fstest.CreateFile("Dockerfile", dockerfile, 0600),
+		fstest.CreateFile(".dockerignore", []byte("# comment\r\n\r\n/tmp/\r\n!tmp/keep\r\n"), 0600),
+		fstest.CreateDir("sub", 0700),
+		fstest.CreateFile("sub/alt.Dockerfile", dockerfile, 0600),
+		fstest.CreateFile("sub/alt.Dockerfile.dockerignore", []byte("*.log\n"), 0600),
+		fstest.CreateFile("empty.Dockerfile", dockerfile, 0600),
+		fstest.CreateFile("empty.Dockerfile.dockerignore", []byte("# no rules\n"), 0600),
+		fstest.CreateFile("linked.Dockerfile", dockerfile, 0600),
+		fstest.Symlink("private", "linked.Dockerfile.dockerignore"),
+		fstest.CreateFile("private", []byte("do-not-log\n"), 0600),
+		fstest.CreateFile("do-not-log", nil, 0600),
+	)
+	assets := integration.Tmpdir(t,
+		fstest.CreateFile(".dockerignore", []byte("*.bak\n"), 0600),
+		fstest.CreateFile("logo", nil, 0600),
+	)
+
+	for _, tc := range []struct {
+		filename string
+		patterns string
+	}{
+		{
+			filename: "Dockerfile",
+			patterns: "[internal] patterns from .dockerignore\ntmp\n!tmp/keep\n",
+		},
+		{
+			filename: "sub/alt.Dockerfile",
+			patterns: "[internal] patterns from sub/alt.Dockerfile.dockerignore\n*.log\n",
+		},
+		{
+			filename: "empty.Dockerfile",
+		},
+		{
+			filename: "linked.Dockerfile",
+		},
+	} {
+		t.Run(tc.filename, func(t *testing.T) {
+			dest := t.TempDir()
+			ch := make(chan *client.SolveStatus)
+			eg, ctx := errgroup.WithContext(sb.Context())
+			eg.Go(func() error {
+				_, err := f.Solve(ctx, c, client.SolveOpt{
+					FrontendAttrs: map[string]string{
+						"filename":       tc.filename,
+						"context:assets": "local:assets",
+					},
+					LocalMounts: map[string]fsutil.FS{
+						dockerui.DefaultLocalNameDockerfile: dir,
+						dockerui.DefaultLocalNameContext:    dir,
+						"assets":                            assets,
+					},
+					Exports: []client.ExportEntry{{Type: client.ExporterLocal, OutputDir: dest}},
+				}, ch)
+				return err
+			})
+			names := map[digest.Digest]string{}
+			logs := map[digest.Digest]string{}
+			for st := range ch {
+				for _, v := range st.Vertexes {
+					if strings.Contains(v.Name, "] patterns from ") {
+						names[v.Digest] = v.Name
+					}
+				}
+				for _, l := range st.Logs {
+					logs[l.Vertex] += string(l.Data)
+				}
+			}
+			require.NoError(t, eg.Wait())
+			var got []string
+			for id, name := range names {
+				got = append(got, name+"\n"+logs[id])
+			}
+			want := []string{"[context assets] patterns from .dockerignore\n*.bak\n"}
+			if tc.patterns != "" {
+				want = append(want, tc.patterns)
+			}
+			require.ElementsMatch(t, want, got)
+			if tc.filename == "linked.Dockerfile" {
+				require.NoFileExists(t, filepath.Join(dest, "src", "do-not-log"))
+			} else {
+				require.FileExists(t, filepath.Join(dest, "src", "do-not-log"))
+			}
+		})
+	}
 }
 
 func testDockerignoreInvalid(t *testing.T, sb integration.Sandbox) {
