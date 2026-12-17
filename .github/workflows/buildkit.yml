@@ -93,7 +93,7 @@ jobs:
           sarif_file: ${{ env.DESTDIR }}/govulncheck.out
 
   binaries:
-    uses: docker/github-builder/.github/workflows/bake.yml@484676bccc2a2e573625b1b506d935e1224ee334 # v1.21.0
+    uses: docker/github-builder/.github/workflows/bake.yml@d05aa2abdc70e01efba93e917b2f135d31e5151e # v1.22.0
     permissions:
       contents: read # same as global permission
       id-token: write # for signing attestation(s) with GitHub OIDC Token
@@ -208,7 +208,7 @@ jobs:
             core.setOutput('includes', JSON.stringify(matrix));
 
   image:
-    uses: docker/github-builder/.github/workflows/bake.yml@484676bccc2a2e573625b1b506d935e1224ee334 # v1.21.0
+    uses: docker/github-builder/.github/workflows/bake.yml@d05aa2abdc70e01efba93e917b2f135d31e5151e # v1.22.0
     needs:
       - image-prepare
       - test
