@@ -16,6 +16,7 @@ import (
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/remotes/docker"
 	"github.com/containerd/containerd/v2/pkg/gc"
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/moby/buildkit/cache"
 	"github.com/moby/buildkit/cache/metadata"
@@ -228,7 +229,9 @@ func NewWorker(ctx context.Context, opt WorkerOpt) (*Worker, error) {
 		return nil, err
 	}
 	for _, l := range leases {
-		opt.LeaseManager.Delete(ctx, l)
+		if err := opt.LeaseManager.Delete(ctx, l); err != nil && !cerrdefs.IsNotFound(err) {
+			return nil, errors.Wrapf(err, "failed to delete temporary lease %s", l.ID)
+		}
 	}
 
 	return &Worker{
