@@ -78,6 +78,7 @@ var allTests = []func(t *testing.T, sb integration.Sandbox){
 	testBuildExportWithForeignLayer,
 	testBuildExportWithUncompressed,
 	testBuildExportZstd,
+	testBuildExportZstdChunked,
 	testBuildPushAndValidate,
 	testExportBusyboxLocal,
 	testExportedImageLabels,
