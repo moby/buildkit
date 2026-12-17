@@ -19,6 +19,16 @@ const (
 	linksBucket     = "_links"
 	byResultBucket  = "_byresult"
 	backlinksBucket = "_backlinks"
+
+	// backlinkFanoutThreshold is the parent _links entry count above which
+	// AddLink stores forward link keys in _backlinks values so Release and
+	// WalkBacklinks avoid O(D) linear scans on high-fanout parents.
+	backlinkFanoutThreshold = 16
+
+	// maxBacklinkLinksPerPair caps the number of distinct links indexed in a
+	// single _backlinks[target][parent] value; exceeding it resets the value to
+	// the empty sentinel so AddLink avoids quadratic scans/copies.
+	maxBacklinkLinksPerPair = 16
 )
 
 type Store struct {
@@ -268,26 +278,8 @@ func (s *Store) emptyBranchWithParents(tx *bolt.Tx, id []byte) error {
 	if backlinks := tx.Bucket([]byte(backlinksBucket)).Bucket(id); backlinks != nil {
 		if err := backlinks.ForEach(func(k, v []byte) error {
 			if subLinks := tx.Bucket([]byte(linksBucket)).Bucket(k); subLinks != nil {
-				// Perform deletion outside of the iteration.
-				// https://github.com/etcd-io/bbolt/pull/611
-				var toDelete []string
-				if err := subLinks.ForEach(func(k, v []byte) error {
-					parts := bytes.Split(k, []byte("@"))
-					if len(parts) != 2 {
-						return errors.Errorf("invalid key %s", k)
-					}
-					if bytes.Equal(id, parts[1]) {
-						toDelete = append(toDelete, string(k))
-					}
-					return nil
-				}); err != nil {
+				if err := deleteLinksToTarget(subLinks, id, v); err != nil {
 					return err
-				}
-
-				for _, k := range toDelete {
-					if err := subLinks.Delete([]byte(k)); err != nil {
-						return err
-					}
 				}
 
 				if isEmptyBucket(subLinks) {
@@ -330,13 +322,49 @@ func (s *Store) AddLink(id string, link solver.CacheInfoLink, target string) err
 			return err
 		}
 
+		parentLinks := b
 		b, err = tx.Bucket([]byte(backlinksBucket)).CreateBucketIfNotExists([]byte(target))
 		if err != nil {
 			return err
 		}
 
-		if err := b.Put([]byte(id), []byte{}); err != nil {
-			return err
+		existing := b.Get([]byte(id))
+		switch {
+		case existing == nil:
+			val := []byte{}
+			if bucketExceedsThreshold(parentLinks, backlinkFanoutThreshold) {
+				val = dt
+			}
+			if err := b.Put([]byte(id), val); err != nil {
+				return err
+			}
+		case len(existing) == 0:
+			// Low-fanout, legacy, or capped empty sentinel; keep empty so delete/walk
+			// scans _links[parent] without losing unindexed links.
+		case existing[0] != '{':
+			// Unknown future encoding; reset to empty sentinel for safe fallback.
+			if err := b.Put([]byte(id), []byte{}); err != nil {
+				return err
+			}
+		default:
+			found := false
+			count := 0
+			for item := range bytes.SplitSeq(existing, []byte{'\n'}) {
+				count++
+				if bytes.Equal(item, dt) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				val := []byte{}
+				if count < maxBacklinkLinksPerPair {
+					val = bytes.Join([][]byte{existing, dt}, []byte{'\n'})
+				}
+				if err := b.Put([]byte(id), val); err != nil {
+					return err
+				}
+			}
 		}
 
 		return nil
@@ -470,11 +498,24 @@ func (s *Store) WalkBacklinks(id string, fn func(id string, link solver.CacheInf
 		}
 
 		if err := b.ForEach(func(bid, v []byte) error {
-			b = links.Bucket(bid)
-			if b == nil {
+			subLinks := links.Bucket(bid)
+			if subLinks == nil {
 				return nil
 			}
-			if err := b.ForEach(func(k, v []byte) error {
+			if len(v) > 0 && v[0] == '{' {
+				for dt := range bytes.SplitSeq(v, []byte{'\n'}) {
+					var l solver.CacheInfoLink
+					if err := json.Unmarshal(dt, &l); err != nil {
+						return err
+					}
+					l.Digest = digest.FromBytes(fmt.Appendf(nil, "%s@%d", l.Digest, l.Output))
+					l.Output = 0
+					outIDs = append(outIDs, string(bid))
+					outLinks = append(outLinks, l)
+				}
+				return nil
+			}
+			if err := subLinks.ForEach(func(k, v []byte) error {
 				parts := bytes.Split(k, []byte("@"))
 				if len(parts) == 2 {
 					if string(parts[1]) != id {
@@ -509,6 +550,50 @@ func (s *Store) WalkBacklinks(id string, fn func(id string, link solver.CacheInf
 		}
 	}
 	return nil
+}
+
+func deleteLinksToTarget(subLinks *bolt.Bucket, id, backlinkVal []byte) error {
+	if len(backlinkVal) > 0 && backlinkVal[0] == '{' {
+		for dt := range bytes.SplitSeq(backlinkVal, []byte{'\n'}) {
+			if err := subLinks.Delete(bytes.Join([][]byte{dt, id}, []byte("@"))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// Perform deletion outside of the iteration.
+	// https://github.com/etcd-io/bbolt/pull/611
+	var toDelete []string
+	if err := subLinks.ForEach(func(k, v []byte) error {
+		parts := bytes.Split(k, []byte("@"))
+		if len(parts) != 2 {
+			return errors.Errorf("invalid key %s", k)
+		}
+		if bytes.Equal(id, parts[1]) {
+			toDelete = append(toDelete, string(k))
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, k := range toDelete {
+		if err := subLinks.Delete([]byte(k)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func bucketExceedsThreshold(b *bolt.Bucket, threshold int) bool {
+	c := b.Cursor()
+	n := 0
+	for k, _ := c.First(); k != nil; k, _ = c.Next() {
+		n++
+		if n > threshold {
+			return true
+		}
+	}
+	return false
 }
 
 func isEmptyBucket(b *bolt.Bucket) bool {
