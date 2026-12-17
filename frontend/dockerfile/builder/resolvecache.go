@@ -33,6 +33,13 @@ func newWithResolveCache(c client.Client) *withResolveCache {
 	}
 }
 
+func (c *withResolveCache) Log(ctx context.Context, name string, data []byte) error {
+	if logger, ok := c.Client.(client.Logger); ok {
+		return logger.Log(ctx, name, data)
+	}
+	return nil
+}
+
 func (c *withResolveCache) ResolveImageConfig(ctx context.Context, ref string, opt sourceresolver.Opt) (string, digest.Digest, []byte, error) {
 	optHash, err := hashstructure.Hash(opt, nil)
 	if err != nil {
