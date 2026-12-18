@@ -298,12 +298,23 @@ func checkDelete(path string, base string, f os.FileInfo) (delete, skip bool, _ 
 	return false, false, nil
 }
 
+// lgetxattr is a variable so that tests can simulate filesystems without
+// support for an xattr namespace.
+var lgetxattr = sysx.LGetxattr
+
+// isXattrAbsent reports whether err means the xattr is not set. ENOTSUP is
+// returned for a namespace the upperdir's filesystem does not support (e.g.
+// trusted.* under gVisor); no overlay can have stored the xattr there either.
+func isXattrAbsent(err error) bool {
+	return errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP)
+}
+
 // checkOpaque checks if the specified file is an opaque directory
 func checkOpaque(upperdir string, path string, base string, f os.FileInfo) (isOpaque bool, _ error) {
 	if f.IsDir() {
 		for _, oKey := range []string{"trusted.overlay.opaque", "user.overlay.opaque"} {
-			opaque, err := sysx.LGetxattr(filepath.Join(upperdir, path), oKey)
-			if err != nil && !errors.Is(err, unix.ENODATA) {
+			opaque, err := lgetxattr(filepath.Join(upperdir, path), oKey)
+			if err != nil && !isXattrAbsent(err) {
 				return false, errors.Wrapf(err, "failed to retrieve %s attr", oKey)
 			} else if len(opaque) == 1 && opaque[0] == 'y' {
 				// This is an opaque whiteout directory.
@@ -325,8 +336,8 @@ func checkOpaque(upperdir string, path string, base string, f os.FileInfo) (isOp
 func checkRedirect(upperdir string, path string, f os.FileInfo) (bool, error) {
 	if f.IsDir() {
 		rKey := "trusted.overlay.redirect"
-		redirect, err := sysx.LGetxattr(filepath.Join(upperdir, path), rKey)
-		if err != nil && !errors.Is(err, unix.ENODATA) {
+		redirect, err := lgetxattr(filepath.Join(upperdir, path), rKey)
+		if err != nil && !isXattrAbsent(err) {
 			return false, errors.Wrapf(err, "failed to retrieve %s attr", rKey)
 		}
 		return len(redirect) > 0, nil
