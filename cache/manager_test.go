@@ -74,6 +74,7 @@ type cmOut struct {
 	manager Manager
 	lm      leases.Manager
 	cs      content.Store
+	ctdDB   *bolt.DB
 	// testSnapshotter bypasses the namespaced wrapper and must only be used by
 	// tests that need to simulate out-of-band snapshotter changes.
 	testSnapshotter snapshots.Snapshotter
@@ -204,6 +205,7 @@ func newCacheManager(ctx context.Context, t testing.TB, opt cmOpt) (co *cmOut, c
 		manager:         cm,
 		lm:              lm,
 		cs:              store,
+		ctdDB:           db,
 		testSnapshotter: metadataSnapshotter,
 	}, cleanup, nil
 }
@@ -2355,6 +2357,108 @@ func TestConversion(t *testing.T) {
 		}
 	}
 	require.NoError(t, eg.Wait())
+}
+
+// TestGetRemotesForcedCompressionNoExtraWrites checks that exporting a ref with
+// forced compression doesn't write to the containerd metadata DB more than
+// exporting it without force once the blobs of that compression exist. Every
+// export of a cached build takes this path, and concurrent exports serialize
+// on these synced commits.
+func TestGetRemotesForcedCompressionNoExtraWrites(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skipf("unsupported GOOS: %s", runtime.GOOS)
+	}
+
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+
+	tmpdir := t.TempDir()
+	snapshotter, err := native.NewSnapshotter(filepath.Join(tmpdir, "snapshots"))
+	require.NoError(t, err)
+
+	co, cleanup, err := newCacheManager(ctx, t, cmOpt{
+		snapshotter:     snapshotter,
+		snapshotterName: "native",
+	})
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	cm := co.manager
+
+	ctx, done, err := leaseutil.WithLease(ctx, co.lm, leaseutil.MakeTemporary)
+	require.NoError(t, err)
+	defer done(t.Context())
+
+	newChain := func(t *testing.T, name string) *immutableRef {
+		var parent ImmutableRef
+		for i := range 2 {
+			mutRef, err := cm.New(ctx, parent, nil)
+			require.NoError(t, err)
+			m, err := mutRef.Mount(ctx, false, nil)
+			require.NoError(t, err)
+			lm := snapshot.LocalMounter(m)
+			target, err := lm.Mount()
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(target, fmt.Sprintf("%s-%d", name, i)), []byte(name), 0600))
+			require.NoError(t, lm.Unmount())
+			ref, err := mutRef.Commit(ctx)
+			require.NoError(t, err)
+			parent = ref
+		}
+		return parent.(*immutableRef)
+	}
+
+	zstd := compression.New(compression.Zstd)
+	export := func(t *testing.T, ref *immutableRef, comp compression.Config) ([]ocispecs.Descriptor, int64) {
+		// bolt counts written pages, including one meta page per commit.
+		pageWrites := func() int64 {
+			st := co.ctdDB.Stats()
+			return st.TxStats.GetWrite()
+		}
+		before := pageWrites()
+		remotes, err := ref.GetRemotes(ctx, true, config.RefConfig{Compression: comp}, false, nil)
+		require.NoError(t, err)
+		require.Len(t, remotes, 1)
+		return remotes[0].Descriptors, pageWrites() - before
+	}
+	// Goroutines started by earlier exports, such as the removal of finalized
+	// mutable refs, can commit while an export runs. Repeat the export and keep
+	// the lowest count: a forced export that writes does so every time.
+	minWrites := func(t *testing.T, ref *immutableRef, comp compression.Config) ([]ocispecs.Descriptor, int64) {
+		descs, low := export(t, ref, comp)
+		for range 2 {
+			d, n := export(t, ref, comp)
+			require.Equal(t, descs, d)
+			low = min(low, n)
+		}
+		return descs, low
+	}
+
+	for _, tc := range []struct {
+		name  string
+		first compression.Config
+	}{
+		// blobs are created as gzip, zstd is added as a variant
+		{name: "variant", first: compression.New(compression.Gzip).SetForce(true)},
+		// blobs are created as zstd
+		{name: "native", first: zstd.SetForce(true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := newChain(t, tc.name)
+			export(t, ref, tc.first)
+			forcedDescs, _ := export(t, ref, zstd.SetForce(true))
+
+			// Without force, existing blobs are exported as they are. The test
+			// holds a lease, so GetRemotes creates none and this writes nothing.
+			_, unforcedWrites := minWrites(t, ref, zstd)
+			descs, forcedWrites := minWrites(t, ref, zstd.SetForce(true))
+
+			require.Equal(t, forcedDescs, descs)
+			for _, desc := range descs {
+				require.Equal(t, ocispecs.MediaTypeImageLayerZstd, desc.MediaType)
+			}
+			require.Equal(t, unforcedWrites, forcedWrites, "metadata DB page writes of a forced export of existing zstd blobs")
+		})
+	}
 }
 
 type idxToVariants []map[compression.Type]ocispecs.Descriptor
