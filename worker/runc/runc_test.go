@@ -49,6 +49,15 @@ func newWorkerOpt(t *testing.T, processMode oci.ProcessMode) base.WorkerOpt {
 	return workerOpt
 }
 
+func newWorker(t *testing.T, processMode oci.ProcessMode) *base.Worker {
+	t.Helper()
+	workerOpt := newWorkerOpt(t, processMode)
+	w, err := base.NewWorker(t.Context(), workerOpt)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, w.Close()) })
+	return w
+}
+
 func checkRequirement(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("requires root")
@@ -65,9 +74,7 @@ func TestRuncWorker(t *testing.T) {
 	t.Parallel()
 	checkRequirement(t)
 
-	workerOpt := newWorkerOpt(t, oci.ProcessSandbox)
-	w, err := base.NewWorker(t.Context(), workerOpt)
-	require.NoError(t, err)
+	w := newWorker(t, oci.ProcessSandbox)
 
 	ctx := tests.NewCtx("buildkit-test")
 	sm, err := session.NewManager()
@@ -186,9 +193,7 @@ func TestRuncWorkerNoProcessSandbox(t *testing.T) {
 	t.Parallel()
 	checkRequirement(t)
 
-	workerOpt := newWorkerOpt(t, oci.NoProcessSandbox)
-	w, err := base.NewWorker(t.Context(), workerOpt)
-	require.NoError(t, err)
+	w := newWorker(t, oci.NoProcessSandbox)
 
 	ctx := tests.NewCtx("buildkit-test")
 	sm, err := session.NewManager()
@@ -216,9 +221,7 @@ func TestRuncWorkerNoProcessSandboxSessionKeyring(t *testing.T) {
 	t.Parallel()
 	checkRequirement(t)
 
-	workerOpt := newWorkerOpt(t, oci.NoProcessSandbox)
-	w, err := base.NewWorker(t.Context(), workerOpt)
-	require.NoError(t, err)
+	w := newWorker(t, oci.NoProcessSandbox)
 
 	ctx := tests.NewCtx("buildkit-test")
 	sm, err := session.NewManager()
@@ -244,9 +247,7 @@ func TestRuncWorkerExec(t *testing.T) {
 	t.Parallel()
 	checkRequirement(t)
 
-	workerOpt := newWorkerOpt(t, oci.ProcessSandbox)
-	w, err := base.NewWorker(t.Context(), workerOpt)
-	require.NoError(t, err)
+	w := newWorker(t, oci.ProcessSandbox)
 
 	tests.TestWorkerExec(t, w)
 }
@@ -255,9 +256,7 @@ func TestRuncWorkerExecFailures(t *testing.T) {
 	t.Parallel()
 	checkRequirement(t)
 
-	workerOpt := newWorkerOpt(t, oci.ProcessSandbox)
-	w, err := base.NewWorker(t.Context(), workerOpt)
-	require.NoError(t, err)
+	w := newWorker(t, oci.ProcessSandbox)
 
 	tests.TestWorkerExecFailures(t, w)
 }
@@ -266,9 +265,7 @@ func TestRuncWorkerCancel(t *testing.T) {
 	t.Parallel()
 	checkRequirement(t)
 
-	workerOpt := newWorkerOpt(t, oci.ProcessSandbox)
-	w, err := base.NewWorker(t.Context(), workerOpt)
-	require.NoError(t, err)
+	w := newWorker(t, oci.ProcessSandbox)
 
 	tests.TestWorkerCancel(t, w)
 }
