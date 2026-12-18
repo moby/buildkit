@@ -261,6 +261,12 @@ func (w *Worker) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	// Finish container cleanup before closing the network providers it uses.
+	if w.ResourceMonitor != nil {
+		if err := w.ResourceMonitor.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if w.ProxyProvider != nil {
 		if err := w.ProxyProvider.Close(); err != nil {
 			errs = append(errs, err)
@@ -268,11 +274,6 @@ func (w *Worker) Close() error {
 	}
 	for _, provider := range w.NetworkProviders {
 		if err := provider.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if w.ResourceMonitor != nil {
-		if err := w.ResourceMonitor.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
