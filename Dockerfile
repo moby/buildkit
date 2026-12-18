@@ -10,7 +10,7 @@ ARG UBUNTU_VERSION=26.04
 # renovate: datasource=docker depName=tonistiigi/xx
 ARG XX_VERSION=1.10.0
 # renovate: datasource=github-tags depName=opencontainers/runc
-ARG RUNC_VERSION=v1.6.0
+ARG RUNC_VERSION=v1.6.1
 # renovate: datasource=github-tags depName=rootless-containers/rootlesskit
 ARG ROOTLESSKIT_VERSION=v3.4.0
 # renovate: datasource=docker depName=tonistiigi/binfmt versioning=regex:^buildkit-v(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)-(?<build>\d+)$
