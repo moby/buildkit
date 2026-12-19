@@ -1443,6 +1443,15 @@ func (lbf *llbBridgeForwarder) ReleaseContainer(ctx context.Context, in *pb.Rele
 	return &pb.ReleaseContainerResponse{}, stack.Enable(err)
 }
 
+func (lbf *llbBridgeForwarder) Log(ctx context.Context, in *pb.LogRequest) (*pb.LogResponse, error) {
+	if logger, ok := lbf.llbBridge.(gwclient.Logger); ok {
+		if err := logger.Log(ctx, in.Name, in.Data); err != nil {
+			return nil, err
+		}
+	}
+	return &pb.LogResponse{}, nil
+}
+
 func (lbf *llbBridgeForwarder) Warn(ctx context.Context, in *pb.WarnRequest) (*pb.WarnResponse, error) {
 	// validate ranges are valid
 	for _, r := range in.Ranges {

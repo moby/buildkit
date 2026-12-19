@@ -331,6 +331,14 @@ func (c *grpcClient) requestForRef(ref client.Reference) (*pb.SolveRequest, erro
 	return req, nil
 }
 
+func (c *grpcClient) Log(ctx context.Context, name string, data []byte) error {
+	if c.caps.Supports(pb.CapGatewayLog) != nil {
+		return nil
+	}
+	_, err := c.client.Log(ctx, &pb.LogRequest{Name: name, Data: data})
+	return err
+}
+
 func (c *grpcClient) Warn(ctx context.Context, dgst digest.Digest, msg string, opts client.WarnOpts) error {
 	_, err := c.client.Warn(ctx, &pb.WarnRequest{
 		Digest: string(dgst),

@@ -76,7 +76,8 @@ func (sw *streamWriter) checkLimit(n int) int {
 
 	maxSize := -1
 	if defaultMaxLogSpeed != -1 {
-		maxSize = int(math.Ceil(time.Since(sw.created).Seconds())) * defaultMaxLogSpeed
+		// The first write may run in the same clock tick as stream creation.
+		maxSize = max(1, int(math.Ceil(time.Since(sw.created).Seconds()))) * defaultMaxLogSpeed
 		sw.clipReasonSpeed = true
 	}
 	if maxSize == -1 || maxSize > defaultMaxLogSize {

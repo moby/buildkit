@@ -190,3 +190,11 @@ func (gwf *GatewayForwarder) Warn(ctx context.Context, req *gwapi.WarnRequest) (
 	}
 	return fwd.Warn(ctx, req)
 }
+
+func (gwf *GatewayForwarder) Log(ctx context.Context, req *gwapi.LogRequest) (*gwapi.LogResponse, error) {
+	fwd, err := gwf.lookupForwarder(ctx)
+	if err != nil {
+		return nil, errors.Wrap(err, "forwarding Log")
+	}
+	return fwd.Log(ctx, req)
+}
