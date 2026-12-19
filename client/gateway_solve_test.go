@@ -13,6 +13,7 @@ import (
 	"github.com/moby/buildkit/util/grpcerrors"
 	"github.com/moby/buildkit/util/testutil/integration"
 	"github.com/moby/buildkit/util/testutil/workers"
+	digest "github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -106,6 +107,72 @@ func testClientGatewayFailedSolve(t *testing.T, sb integration.Sandbox) {
 	_, err = c.Build(ctx, SolveOpt{}, "", b, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "expected to fail")
+}
+
+func testClientGatewayLog(t *testing.T, sb integration.Sandbox) {
+	ctx := sb.Context()
+	c, err := New(ctx, sb.Address())
+	require.NoError(t, err)
+	defer c.Close()
+
+	const name = "[internal] frontend message"
+	var supported bool
+	b := func(ctx context.Context, c client.Client) (*client.Result, error) {
+		logger, ok := c.(client.Logger)
+		if !ok {
+			return nil, errors.New("gateway client does not implement Logger")
+		}
+		caps := c.BuildOpts().Caps
+		supported = caps.Supports(gatewayapi.CapGatewayLog) == nil
+		if supported {
+			if err := logger.Log(ctx, name, []byte("\x1b[2J")); grpcerrors.Code(err) != codes.InvalidArgument {
+				return nil, errors.Errorf("expected invalid log data to be rejected, got %v", err)
+			}
+		}
+		for _, data := range []string{"first\nsecond\n", "third\n"} {
+			if err := logger.Log(ctx, name, []byte(data)); err != nil {
+				return nil, err
+			}
+		}
+		return client.NewResult(), nil
+	}
+
+	ch := make(chan *SolveStatus)
+	done := make(chan struct{})
+	vertices := map[digest.Digest]*Vertex{}
+	logs := map[digest.Digest]string{}
+	go func() {
+		defer close(done)
+		for st := range ch {
+			for _, v := range st.Vertexes {
+				if v.Name == name {
+					vertices[v.Digest] = v
+				}
+			}
+			for _, l := range st.Logs {
+				if l.Stream == 1 {
+					logs[l.Vertex] += string(l.Data)
+				}
+			}
+		}
+	}()
+	_, err = c.Build(ctx, SolveOpt{}, "", b, ch)
+	<-done
+	require.NoError(t, err)
+	if !supported && sb.DockerAddress() != "" {
+		// Older Docker Engine workers don't support frontend logs.
+		require.Empty(t, vertices)
+		return
+	}
+	require.Len(t, vertices, 2)
+	var messages []string
+	for dgst, v := range vertices {
+		require.NotNil(t, v.Started)
+		require.NotNil(t, v.Completed)
+		require.Empty(t, v.Error)
+		messages = append(messages, logs[dgst])
+	}
+	require.ElementsMatch(t, []string{"first\nsecond\n", "third\n"}, messages)
 }
 
 func testClientGatewayNilResult(t *testing.T, sb integration.Sandbox) {
@@ -298,6 +365,12 @@ func testNoBuildID(t *testing.T, sb integration.Sandbox) {
 	_, err = g.Ping(ctx, &gatewayapi.PingRequest{})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no buildid found in context")
+
+	_, err = g.Log(ctx, &gatewayapi.LogRequest{Name: "test", Data: []byte("hello")})
+	if sb.DockerAddress() != "" && grpcerrors.Code(err) == codes.Unimplemented {
+		return
+	}
+	require.ErrorContains(t, err, "no buildid found in context")
 }
 
 func testUnknownBuildID(t *testing.T, sb integration.Sandbox) {

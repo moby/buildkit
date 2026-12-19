@@ -308,6 +308,13 @@ func (c *BridgeClient) discardMounts() {
 	}
 }
 
+func (c *BridgeClient) Log(ctx context.Context, name string, data []byte) error {
+	if logger, ok := c.FrontendLLBBridge.(client.Logger); ok {
+		return logger.Log(ctx, name, data)
+	}
+	return nil
+}
+
 func (c *BridgeClient) Warn(ctx context.Context, dgst digest.Digest, msg string, opts client.WarnOpts) error {
 	return c.FrontendLLBBridge.Warn(ctx, dgst, msg, opts)
 }

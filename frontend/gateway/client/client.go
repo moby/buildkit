@@ -38,6 +38,14 @@ type Client interface {
 	Warn(ctx context.Context, dgst digest.Digest, msg string, opts WarnOpts) error
 }
 
+// Logger is an optional interface for reporting frontend logs in build progress.
+type Logger interface {
+	// Log reports a named progress step with UTF-8 text.
+	// Output may be clipped and retained in build history.
+	// Log is a no-op if the daemon doesn't support frontend logging.
+	Log(ctx context.Context, name string, data []byte) error
+}
+
 // NewContainerRequest encapsulates the requirements for a client to define a
 // new container, without defining the initial process.
 type NewContainerRequest struct {
