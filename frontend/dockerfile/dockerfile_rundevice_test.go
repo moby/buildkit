@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/containerd/continuity"
 	"github.com/containerd/continuity/fs/fstest"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/frontend/dockerui"
@@ -30,7 +31,7 @@ func testDeviceRunEnv(t *testing.T, sb integration.Sandbox) {
 	integration.SkipOnPlatform(t, "windows")
 	f := getFrontend(t, sb)
 
-	require.NoError(t, os.WriteFile(filepath.Join(sb.CDISpecDir(), "vendor1-device.yaml"), []byte(`
+	require.NoError(t, continuity.AtomicWriteFile(filepath.Join(sb.CDISpecDir(), "vendor1-device.yaml"), []byte(`
 cdiVersion: "0.6.0"
 kind: "vendor1.com/device"
 devices:
