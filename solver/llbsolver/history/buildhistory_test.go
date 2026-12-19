@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ctdmetadata "github.com/containerd/containerd/v2/core/metadata"
@@ -44,6 +45,40 @@ func TestQueueHistoryConfig(t *testing.T) {
 			require.Equal(t, tc.wantEntries, tc.q.maxEntries())
 		})
 	}
+}
+
+func TestFinalizeAll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &Queue{finalizers: make(map[string]*finalizer)}
+		first, finishFirst := h.AcquireFinalizer("first")
+		second, finishSecond := h.AcquireFinalizer("second")
+		result := make(chan error, 1)
+		go func() { result <- h.FinalizeAll(t.Context()) }()
+
+		// Both writers must be able to start before either one finishes.
+		<-first
+		<-second
+		finishFirst()
+		synctest.Wait()
+		select {
+		case <-result:
+			t.Fatal("returned before the second trace was saved")
+		default:
+		}
+		finishSecond()
+		require.NoError(t, <-result)
+	})
+}
+
+func TestFinalizeAllTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &Queue{finalizers: make(map[string]*finalizer)}
+		_, done := h.AcquireFinalizer("pending")
+		defer done()
+		ctx, cancel := context.WithTimeoutCause(t.Context(), time.Second, context.DeadlineExceeded)
+		defer cancel()
+		require.ErrorIs(t, h.FinalizeAll(ctx), context.DeadlineExceeded)
+	})
 }
 
 func TestStatusSummary(t *testing.T) {
