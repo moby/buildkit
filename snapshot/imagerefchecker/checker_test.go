@@ -44,14 +44,14 @@ func TestExists(t *testing.T) {
 	})()
 	require.NoError(t, err)
 
-	require.True(t, c.Exists("same", []digest.Digest{layer1, layer2}))
-	require.False(t, c.Exists("prefix", []digest.Digest{layer1}))
+	require.True(t, c.Exists("same", []digest.Digest{layer1, layer2}, ""))
+	require.False(t, c.Exists("prefix", []digest.Digest{layer1}, ""))
 
 	// A record without a blob has an empty digest at the end of its chain. It
 	// was never exported, so no image can reference it, even though its chain
 	// without the empty digest is the same as the image.
-	require.False(t, c.Exists("noblob", []digest.Digest{layer1, layer2, ""}))
-	require.False(t, c.Exists("noblob-nested", []digest.Digest{layer1, layer2, "", ""}))
+	require.False(t, c.Exists("noblob", []digest.Digest{layer1, layer2, ""}, ""))
+	require.False(t, c.Exists("noblob-nested", []digest.Digest{layer1, layer2, "", ""}, ""))
 }
 
 type imageStore struct {

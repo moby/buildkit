@@ -49,7 +49,7 @@ type ManagerOpt struct {
 	Snapshotter          snapshot.Snapshotter
 	ContentStore         content.Store
 	LeaseManager         leases.Manager
-	PruneRefChecker      ExternalRefCheckerFunc
+	ExternalRefChecker   ExternalRefCheckerFunc
 	GarbageCollect       func(ctx context.Context) (gc.Stats, error)
 	Applier              diff.Applier
 	Differ               diff.Comparer
@@ -83,23 +83,28 @@ type Manager interface {
 	Close() error
 }
 
+// ExternalRefCheckerFunc returns a checker for cache records that are used
+// outside of BuildKit, for example by images or containers. Such records are
+// reported as shared and are kept by prune, unless prune removes all records.
 type ExternalRefCheckerFunc func() (ExternalRefChecker, error)
 
 type ExternalRefChecker interface {
-	Exists(string, []digest.Digest) bool
+	// Exists reports if the cache record with the given ID, layer blob chain
+	// and snapshot is used outside of BuildKit.
+	Exists(key string, blobs []digest.Digest, snapshotID string) bool
 }
 
 type cacheManager struct {
-	records         map[string]*cacheRecord
-	mu              sync.Mutex
-	Snapshotter     snapshot.MergeSnapshotter
-	ContentStore    content.Store
-	LeaseManager    leases.Manager
-	PruneRefChecker ExternalRefCheckerFunc
-	GarbageCollect  func(ctx context.Context) (gc.Stats, error)
-	Applier         diff.Applier
-	Differ          diff.Comparer
-	MetadataStore   *metadata.Store
+	records            map[string]*cacheRecord
+	mu                 sync.Mutex
+	Snapshotter        snapshot.MergeSnapshotter
+	ContentStore       content.Store
+	LeaseManager       leases.Manager
+	ExternalRefChecker ExternalRefCheckerFunc
+	GarbageCollect     func(ctx context.Context) (gc.Stats, error)
+	Applier            diff.Applier
+	Differ             diff.Comparer
+	MetadataStore      *metadata.Store
 
 	root                 string
 	mountPool            sharableMountPool
@@ -146,7 +151,7 @@ func NewManager(opt ManagerOpt) (Manager, error) {
 		Snapshotter:          snapshot.NewMergeSnapshotter(context.TODO(), opt.Snapshotter, opt.LeaseManager),
 		ContentStore:         opt.ContentStore,
 		LeaseManager:         opt.LeaseManager,
-		PruneRefChecker:      opt.PruneRefChecker,
+		ExternalRefChecker:   opt.ExternalRefChecker,
 		GarbageCollect:       opt.GarbageCollect,
 		Applier:              opt.Applier,
 		Differ:               opt.Differ,
@@ -1113,7 +1118,7 @@ func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt
 	}
 
 	var check ExternalRefChecker
-	if f := cm.PruneRefChecker; f != nil && (!opt.All || len(opt.Filter) > 0) {
+	if f := cm.ExternalRefChecker; f != nil && (!opt.All || len(opt.Filter) > 0) {
 		c, err := f()
 		if err != nil {
 			return errors.WithStack(err)
@@ -1226,7 +1231,7 @@ func (cm *cacheManager) pruneOnce(ctx context.Context, ch chan client.UsageInfo,
 
 			shared := false
 			if opt.checkShared != nil {
-				shared = opt.checkShared.Exists(cr.ID(), cr.layerDigestChain())
+				shared = opt.checkShared.Exists(cr.ID(), cr.layerDigestChain(), cr.getSnapshotID())
 			}
 
 			if !opt.all {
@@ -1398,10 +1403,10 @@ func (cm *cacheManager) pruneOnce(ctx context.Context, ch chan client.UsageInfo,
 }
 
 func (cm *cacheManager) markShared(m map[string]*cacheUsageInfo) error {
-	if cm.PruneRefChecker == nil {
+	if cm.ExternalRefChecker == nil {
 		return nil
 	}
-	c, err := cm.PruneRefChecker()
+	c, err := cm.ExternalRefChecker()
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -1423,7 +1428,7 @@ func (cm *cacheManager) markShared(m map[string]*cacheUsageInfo) error {
 		if m[id].shared {
 			continue
 		}
-		if b := c.Exists(id, m[id].parentChain); b {
+		if b := c.Exists(id, m[id].parentChain, m[id].snapshotID); b {
 			markAllParentsShared(id)
 		}
 	}
@@ -1443,6 +1448,7 @@ type cacheUsageInfo struct {
 	recordType  client.UsageRecordType
 	shared      bool
 	parentChain []digest.Digest
+	snapshotID  string
 }
 
 func (cm *cacheManager) DiskUsage(ctx context.Context, opt client.DiskUsageInfo) ([]*client.UsageInfo, error) {
@@ -1476,6 +1482,7 @@ func (cm *cacheManager) DiskUsage(ctx context.Context, opt client.DiskUsageInfo)
 			doubleRef:   cr.equalImmutable != nil,
 			recordType:  cr.GetRecordType(),
 			parentChain: cr.layerDigestChain(),
+			snapshotID:  cr.getSnapshotID(),
 		}
 		if c.recordType == "" {
 			c.recordType = client.UsageRecordTypeRegular

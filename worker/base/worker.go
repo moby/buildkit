@@ -95,6 +95,10 @@ type WorkerOpt struct {
 	ResourceMonitor      *resources.Monitor
 	CDIManager           *cdidevices.Manager
 	UseCommonSnapshotIDs bool
+	// ExternalRefChecker optionally reports cache records that are used
+	// outside of BuildKit, in addition to the ones used by images in
+	// ImageStore.
+	ExternalRefChecker cache.ExternalRefCheckerFunc
 }
 
 // Worker is a local worker instance with dedicated snapshotter, cache, and so on.
@@ -120,7 +124,7 @@ func NewWorker(ctx context.Context, opt WorkerOpt) (*Worker, error) {
 
 	cm, err := cache.NewManager(cache.ManagerOpt{
 		Snapshotter:          opt.Snapshotter,
-		PruneRefChecker:      imageRefChecker,
+		ExternalRefChecker:   combineRefCheckers(imageRefChecker, opt.ExternalRefChecker),
 		Applier:              opt.Applier,
 		GarbageCollect:       opt.GarbageCollect,
 		LeaseManager:         opt.LeaseManager,
@@ -751,4 +755,33 @@ func ID(root string) (string, error) {
 		return "", err
 	}
 	return string(b), nil
+}
+
+func combineRefCheckers(fns ...cache.ExternalRefCheckerFunc) cache.ExternalRefCheckerFunc {
+	fns = slices.DeleteFunc(fns, func(fn cache.ExternalRefCheckerFunc) bool { return fn == nil })
+	switch len(fns) {
+	case 0:
+		return nil
+	case 1:
+		return fns[0]
+	}
+	return func() (cache.ExternalRefChecker, error) {
+		checkers := make(multiRefChecker, 0, len(fns))
+		for _, fn := range fns {
+			c, err := fn()
+			if err != nil {
+				return nil, errors.WithStack(err)
+			}
+			checkers = append(checkers, c)
+		}
+		return checkers, nil
+	}
+}
+
+type multiRefChecker []cache.ExternalRefChecker
+
+func (m multiRefChecker) Exists(key string, blobs []digest.Digest, snapshotID string) bool {
+	return slices.ContainsFunc(m, func(c cache.ExternalRefChecker) bool {
+		return c.Exists(key, blobs, snapshotID)
+	})
 }
