@@ -64,7 +64,7 @@ func NewExecOp(v solver.Vertex, op *pb.Op_Exec, platform *pb.Platform, cm cache.
 	name := fmt.Sprintf("exec %s", strings.Join(op.Exec.Meta.Args, " "))
 	return &ExecOp{
 		op:             op.Exec,
-		mm:             mounts.NewMountManager(name, cm, sm),
+		mm:             mounts.NewMountManager(name, cm, sm, mounts.WithHostCacheMounts(hostCacheMountsOf(w)), mounts.WithInputDigests(inputDigests(v))),
 		cm:             cm,
 		sm:             sm,
 		exec:           exec,
@@ -84,6 +84,27 @@ func (e *ExecOp) Digest() digest.Digest {
 
 func (e *ExecOp) Proto() *pb.ExecOp {
 	return e.op
+}
+
+// inputDigests identifies each input by the LLB digest of the vertex producing
+// it and the output index, which every daemon computes the same way.
+func inputDigests(v solver.Vertex) []digest.Digest {
+	dgsts := make([]digest.Digest, len(v.Inputs()))
+	for i, in := range v.Inputs() {
+		dgsts[i] = digest.FromString(fmt.Sprintf("%s:%d", in.Vertex.Digest(), in.Index))
+	}
+	return dgsts
+}
+
+// hostCacheMountsOf is an optional worker capability rather than part of
+// worker.Worker, so workers implemented outside BuildKit keep compiling.
+func hostCacheMountsOf(w worker.Worker) *mounts.HostCacheMounts {
+	if hw, ok := w.(interface {
+		HostCacheMounts() *mounts.HostCacheMounts
+	}); ok {
+		return hw.HostCacheMounts()
+	}
+	return nil
 }
 
 func cloneExecOp(old *pb.ExecOp) *pb.ExecOp {
