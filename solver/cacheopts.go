@@ -28,6 +28,46 @@ func WithCacheOptGetter(ctx context.Context, getter func(includeAncestors bool, 
 	return context.WithValue(ctx, cacheOptGetterKey{}, getter)
 }
 
+// chainCacheOptGetters returns a CacheOptGetter that queries primary first and
+// only falls back to fallback for keys missing from primary's result.
+func chainCacheOptGetters(primary, fallback func(includeAncestors bool, keys ...any) map[any]any) func(includeAncestors bool, keys ...any) map[any]any {
+	if primary == nil {
+		return fallback
+	}
+	if fallback == nil {
+		return primary
+	}
+	return func(includeAncestors bool, keys ...any) map[any]any {
+		vals := primary(includeAncestors, keys...)
+		var missing []any
+		for _, k := range keys {
+			if _, ok := vals[k]; !ok {
+				missing = append(missing, k)
+			}
+		}
+		if len(missing) == 0 {
+			return vals
+		}
+		fbVals := fallback(includeAncestors, missing...)
+		if len(fbVals) == 0 {
+			return vals
+		}
+		if vals == nil {
+			return fbVals
+		}
+		out := make(map[any]any, len(vals)+len(fbVals))
+		for k, v := range vals {
+			out[k] = v
+		}
+		for k, v := range fbVals {
+			if _, ok := out[k]; !ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+}
+
 func withAncestorCacheOpts(ctx context.Context, start *state) context.Context {
 	return WithCacheOptGetter(ctx, func(includeAncestors bool, keys ...any) map[any]any {
 		keySet := make(map[any]struct{})

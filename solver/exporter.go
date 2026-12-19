@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/buildkit/util/bklog"
 	digest "github.com/opencontainers/go-digest"
 )
 
@@ -94,8 +95,9 @@ func addBacklinks(t CacheExporterTarget, cm *cacheManager, id string, bkm map[st
 type contextT string
 
 var (
-	backlinkKey = contextT("solver/exporter/backlinks")
-	resKey      = contextT("solver/exporter/res")
+	backlinkKey      = contextT("solver/exporter/backlinks")
+	resKey           = contextT("solver/exporter/res")
+	baseOptGetterKey = contextT("solver/exporter/baseOptGetter")
 )
 
 func (e *exporter) ExportTo(ctx context.Context, t CacheExporterTarget, opt CacheExportOpt) ([]CacheExporterRecord, error) {
@@ -112,6 +114,10 @@ func (e *exporter) ExportTo(ctx context.Context, t CacheExporterTarget, opt Cach
 	if r := ctx.Value(resKey); r == nil {
 		res = map[*exporter][]CacheExporterRecord{}
 		ctx = context.WithValue(ctx, resKey, res)
+		// Preserve any caller-supplied CacheOptGetter (e.g. withDescHandlerCacheOpts)
+		// separately from per-record recordCtxOpts so nested records can fall back to
+		// their own ancestry without stacking unbounded getter chains.
+		ctx = context.WithValue(ctx, baseOptGetterKey, CacheOptGetterOf(ctx))
 	} else {
 		res = r.(map[*exporter][]CacheExporterRecord)
 	}
@@ -145,8 +151,14 @@ func (e *exporter) ExportTo(ctx context.Context, t CacheExporterTarget, opt Cach
 	var i int
 
 	mainCtx := ctx
-	if CacheOptGetterOf(ctx) == nil && e.recordCtxOpts != nil {
-		ctx = e.recordCtxOpts(ctx)
+	if e.recordCtxOpts != nil {
+		baseGetter, _ := ctx.Value(baseOptGetterKey).(func(includeAncestors bool, keys ...any) map[any]any)
+		recordCtx := e.recordCtxOpts(ctx)
+		if recordGetter := CacheOptGetterOf(recordCtx); baseGetter != nil && recordGetter != nil {
+			ctx = WithCacheOptGetter(recordCtx, chainCacheOptGetters(baseGetter, recordGetter))
+		} else {
+			ctx = recordCtx
+		}
 	}
 	v := e.record
 	for exportRecord && addRecord {
@@ -237,6 +249,7 @@ func (e *exporter) ExportTo(ctx context.Context, t CacheExporterTarget, opt Cach
 		for _, dep := range deps {
 			rec, err := dep.CacheKey.Exporter.ExportTo(ctx, t, opt)
 			if err != nil {
+				bklog.G(ctx).WithError(err).Debugf("failed to export cache dependency %s", dep.CacheKey.Digest())
 				continue
 			}
 			for _, r := range rec {
@@ -252,6 +265,7 @@ func (e *exporter) ExportTo(ctx context.Context, t CacheExporterTarget, opt Cach
 		for _, de := range secondaryExporters {
 			recs, err := de.cacheKey.CacheKey.Exporter.ExportTo(mainCtx, t, opt)
 			if err != nil {
+				bklog.G(ctx).WithError(err).Debugf("failed to export secondary cache dependency %s", de.cacheKey.CacheKey.Digest())
 				continue
 			}
 			for _, r := range recs {
