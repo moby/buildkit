@@ -74,7 +74,8 @@ func (nc *NamedContext) load(ctx context.Context, count int) (*llb.State, *docke
 		vv[0] = "git"
 	}
 
-	switch vv[0] {
+	// URL schemes are case-insensitive (RFC 3986)
+	switch strings.ToLower(vv[0]) {
 	case "docker-image":
 		ref := strings.TrimPrefix(vv[1], "//")
 		if ref == EmptyImageName {
