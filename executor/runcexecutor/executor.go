@@ -264,21 +264,31 @@ func (w *runcExecutor) Run(ctx context.Context, id string, root executor.Mount, 
 	if err := os.Mkdir(bundle, 0o711); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	defer os.RemoveAll(bundle)
+	rootFSPath := filepath.Join(bundle, "rootfs")
+	defer func() {
+		if rmErr := removeBundle(bundle, rootFSPath); rmErr != nil {
+			bklog.G(context.WithoutCancel(ctx)).WithError(rmErr).Warnf("failed to remove bundle %s", bundle)
+		}
+	}()
 
 	var rootUID, rootGID int
 	if w.idmap != nil {
 		rootUID, rootGID = w.idmap.RootPair()
 	}
 
-	rootFSPath := filepath.Join(bundle, "rootfs")
 	if err := user.MkdirAllAndChown(rootFSPath, 0o700, rootUID, rootGID); err != nil {
 		return nil, errors.WithStack(err)
 	}
+	// Registered before mounting so that a partially applied mount.All is
+	// unmounted before the bundle is removed.
+	defer func() {
+		if uerr := unmountRootFS(context.WithoutCancel(ctx), rootFSPath); uerr != nil {
+			err = stderrors.Join(err, uerr)
+		}
+	}()
 	if err := mount.All(rootMount, rootFSPath); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	defer mount.Unmount(rootFSPath, 0)
 
 	defer executor.MountStubsCleaner(context.WithoutCancel(ctx), rootFSPath, mounts, meta.RemoveMountStubsRecursive)()
 	if proxyNS, ok := namespace.(network.ProxyNamespace); ok {
