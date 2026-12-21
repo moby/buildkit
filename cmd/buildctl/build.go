@@ -49,7 +49,7 @@ var buildCommand = &cli.Command{
 		},
 		&cli.StringFlag{
 			Name:  "progress",
-			Usage: "Set type of progress (auto, plain, tty, rawjson). Use plain to show container output",
+			Usage: "Set type of progress (auto, plain, color, tty, rawjson). Use plain or color to show container output",
 			Value: "auto",
 		},
 		&cli.StringFlag{

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/morikuni/aec"
 	digest "github.com/opencontainers/go-digest"
 	"github.com/tonistiigi/units"
 )
@@ -33,6 +34,14 @@ type textMux struct {
 	notFirst  bool
 	nextIndex int
 	desc      string
+	color     bool
+}
+
+func (p *textMux) colorize(s string, color aec.ANSI) string {
+	if !p.color || color == nil {
+		return s
+	}
+	return aec.Apply(s, color)
 }
 
 func (p *textMux) printVtx(t *trace, dgst digest.Digest) {
@@ -65,15 +74,15 @@ func (p *textMux) printVtx(t *trace, dgst digest.Digest) {
 			fmt.Fprintln(p.w, "")
 		} else {
 			if p.desc != "" {
-				fmt.Fprintf(p.w, "#0 %s\n\n", p.desc)
+				fmt.Fprintf(p.w, "%s\n\n", p.colorize(fmt.Sprintf("#0 %s", p.desc), colorRun))
 			}
 			p.notFirst = true
 		}
 
 		if os.Getenv("PROGRESS_NO_TRUNC") == "0" {
-			fmt.Fprintf(p.w, "#%d %s\n", v.index, limitString(v.Name, 72))
+			fmt.Fprintf(p.w, "%s\n", p.colorize(fmt.Sprintf("#%d %s", v.index, limitString(v.Name, 72)), colorRun))
 		} else {
-			fmt.Fprintf(p.w, "#%d %s\n", v.index, v.Name)
+			fmt.Fprintf(p.w, "%s\n", p.colorize(fmt.Sprintf("#%d %s", v.index, v.Name), colorRun))
 		}
 	}
 
@@ -138,7 +147,7 @@ func (p *textMux) printVtx(t *trace, dgst digest.Digest) {
 	v.statusUpdates = map[string]struct{}{}
 
 	for _, w := range v.warnings[v.warningIdx:] {
-		fmt.Fprintf(p.w, "#%d WARN: %s\n", v.index, w.Short)
+		fmt.Fprintf(p.w, "%s\n", p.colorize(fmt.Sprintf("#%d WARN: %s", v.index, w.Short), colorWarning))
 		v.warningIdx++
 	}
 
@@ -181,15 +190,15 @@ func (p *textMux) printVtx(t *trace, dgst digest.Digest) {
 			fmt.Fprintln(p.w, "")
 		}
 		if v.Skipped {
-			fmt.Fprintf(p.w, "#%d SKIPPED\n", v.index)
+			fmt.Fprintf(p.w, "%s\n", p.colorize(fmt.Sprintf("#%d SKIPPED", v.index), colorCancel))
 		} else if v.Error != "" {
 			if strings.HasSuffix(v.Error, context.Canceled.Error()) {
-				fmt.Fprintf(p.w, "#%d CANCELED\n", v.index)
+				fmt.Fprintf(p.w, "%s\n", p.colorize(fmt.Sprintf("#%d CANCELED", v.index), colorCancel))
 			} else {
-				fmt.Fprintf(p.w, "#%d ERROR: %s\n", v.index, v.Error)
+				fmt.Fprintf(p.w, "%s\n", p.colorize(fmt.Sprintf("#%d ERROR: %s", v.index, v.Error), colorError))
 			}
 		} else if v.Cached {
-			fmt.Fprintf(p.w, "#%d CACHED\n", v.index)
+			fmt.Fprintf(p.w, "%s\n", p.colorize(fmt.Sprintf("#%d CACHED", v.index), colorRun))
 		} else {
 			tm := ""
 			var ivals []interval
@@ -204,7 +213,7 @@ func (p *textMux) printVtx(t *trace, dgst digest.Digest) {
 				}
 				tm = fmt.Sprintf(" %.1fs", dt)
 			}
-			fmt.Fprintf(p.w, "#%d DONE%s\n", v.index, tm)
+			fmt.Fprintf(p.w, "%s\n", p.colorize(fmt.Sprintf("#%d DONE%s", v.index, tm), colorRun))
 		}
 	}
 

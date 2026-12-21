@@ -28,6 +28,7 @@ type displayOpts struct {
 	phase       string
 	textDesc    string
 	consoleDesc string
+	color       bool
 }
 
 func newDisplayOpts(opts ...DisplayOpt) *displayOpts {
@@ -50,6 +51,12 @@ func WithDesc(text string, console string) DisplayOpt {
 	return func(b *displayOpts) {
 		b.textDesc = text
 		b.consoleDesc = console
+	}
+}
+
+func withColor(color bool) DisplayOpt {
+	return func(b *displayOpts) {
+		b.color = color
 	}
 }
 
@@ -133,6 +140,8 @@ const (
 	// PlainMode is the human-readable plain text output. This mode is not meant to be read
 	// by machines.
 	PlainMode DisplayMode = "plain"
+	// ColorMode is the human-readable plain text output with ANSI colors when writing to a terminal.
+	ColorMode DisplayMode = "color"
 	// RawJSONMode is the raw JSON text output. It will marshal the various solve status events
 	// to JSON to be read by an external program.
 	RawJSONMode DisplayMode = "rawjson"
@@ -155,6 +164,9 @@ func NewDisplay(out io.Writer, mode DisplayMode, opts ...DisplayOpt) (Display, e
 		fallthrough
 	case PlainMode:
 		return newPlainDisplay(out, opts...), nil
+	case ColorMode:
+		_, err := consoleFromWriter(out)
+		return newPlainDisplay(out, append(opts, withColor(err == nil))...), nil
 	case RawJSONMode:
 		return newRawJSONDisplay(out), nil
 	case QuietMode:
@@ -244,8 +256,9 @@ func newPlainDisplay(w io.Writer, opts ...DisplayOpt) Display {
 		disp: &plainDisplay{
 			t: newTrace(w, false),
 			printer: &textMux{
-				w:    w,
-				desc: dsso.textDesc,
+				w:     w,
+				desc:  dsso.textDesc,
+				color: dsso.color,
 			},
 		},
 	}

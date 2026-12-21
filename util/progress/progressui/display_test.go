@@ -1,9 +1,17 @@
 package progressui
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/containerd/console"
+	"github.com/moby/buildkit/client"
+	"github.com/morikuni/aec"
+	digest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -165,4 +173,112 @@ func TestMergeIntervals(t *testing.T) {
 			require.Equal(t, tc.expected, mergeIntervals(tc.input))
 		})
 	}
+}
+
+func runDisplayEvents(t *testing.T, d Display) {
+	t.Helper()
+	now := time.Now()
+	later := now.Add(100 * time.Millisecond)
+
+	ch := make(chan *client.SolveStatus, 4)
+	ch <- &client.SolveStatus{
+		Vertexes: []*client.Vertex{
+			{
+				Digest:    digest.FromString("v1"),
+				Name:      "RUN echo hi",
+				Started:   &now,
+				Completed: &later,
+			},
+			{
+				Digest:    digest.FromString("v2"),
+				Name:      "RUN fail",
+				Started:   &now,
+				Completed: &later,
+				Error:     "exit code 1",
+			},
+			{
+				Digest:    digest.FromString("v3"),
+				Name:      "RUN skip",
+				Started:   &now,
+				Completed: &later,
+				Skipped:   true,
+			},
+		},
+		Warnings: []*client.VertexWarning{
+			{
+				Vertex: digest.FromString("v1"),
+				Short:  []byte("deprecated flag"),
+			},
+		},
+		Logs: []*client.VertexLog{
+			{
+				Vertex:    digest.FromString("v1"),
+				Timestamp: now,
+				Data:      []byte("hello\n"),
+			},
+		},
+	}
+	close(ch)
+
+	_, err := d.UpdateFrom(context.Background(), ch)
+	require.NoError(t, err)
+}
+
+func TestColorModeNonTerminal(t *testing.T) {
+	var buf bytes.Buffer
+	d, err := NewDisplay(&buf, ColorMode)
+	require.NoError(t, err)
+
+	runDisplayEvents(t, d)
+
+	out := buf.String()
+	require.Contains(t, out, "#1 RUN echo hi")
+	require.Contains(t, out, "#1 DONE")
+	require.Contains(t, out, "#2 ERROR: exit code 1")
+	require.Contains(t, out, "#3 SKIPPED")
+	require.NotContains(t, out, "\x1b[")
+}
+
+func TestColorModeTerminal(t *testing.T) {
+	master, slavePath, err := console.NewPty()
+	require.NoError(t, err)
+	defer master.Close()
+
+	slave, err := os.OpenFile(slavePath, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer slave.Close()
+
+	var buf bytes.Buffer
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _ = io.Copy(&buf, master)
+	}()
+
+	d, err := NewDisplay(slave, ColorMode)
+	require.NoError(t, err)
+	runDisplayEvents(t, d)
+
+	_ = slave.Close()
+	<-readDone
+
+	out := buf.String()
+	require.Contains(t, out, aec.Apply("#1 RUN echo hi", colorRun))
+	require.Contains(t, out, aec.Apply("#1 WARN: deprecated flag", colorWarning))
+	require.Contains(t, out, aec.Apply("#2 ERROR: exit code 1", colorError))
+	require.Contains(t, out, aec.Apply("#3 SKIPPED", colorCancel))
+}
+
+func TestPlainDisplayColorDisabled(t *testing.T) {
+	origRun, origCancel, origWarn, origErr := colorRun, colorCancel, colorWarning, colorError
+	colorRun, colorCancel, colorWarning, colorError = nil, nil, nil, nil
+	defer func() {
+		colorRun, colorCancel, colorWarning, colorError = origRun, origCancel, origWarn, origErr
+	}()
+
+	var buf bytes.Buffer
+	d := newPlainDisplay(&buf, withColor(true))
+	runDisplayEvents(t, d)
+
+	require.NotContains(t, buf.String(), "\x1b[")
 }
