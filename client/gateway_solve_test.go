@@ -145,7 +145,7 @@ func testClientGatewayLog(t *testing.T, sb integration.Sandbox) {
 		defer close(done)
 		for st := range ch {
 			for _, v := range st.Vertexes {
-				if v.Name == name {
+				if v.Name == "[frontend client] "+name {
 					vertices[v.Digest] = v
 				}
 			}

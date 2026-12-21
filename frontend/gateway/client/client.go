@@ -41,6 +41,7 @@ type Client interface {
 // Logger is an optional interface for reporting frontend logs in build progress.
 type Logger interface {
 	// Log reports a named progress step with UTF-8 text.
+	// The daemon prefixes the step name with the frontend's identity.
 	// Output may be clipped and retained in build history.
 	// Log is a no-op if the daemon doesn't support frontend logging.
 	Log(ctx context.Context, name string, data []byte) error

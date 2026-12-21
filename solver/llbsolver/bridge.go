@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/containerd/platforms"
+	"github.com/distribution/reference"
 	"github.com/gohugoio/hashstructure"
 	"github.com/moby/buildkit/cache/remotecache"
 	"github.com/moby/buildkit/client"
@@ -66,9 +67,9 @@ const (
 	maxFrontendLogBytes = 1 << 20
 )
 
-// Log requires a non-blank, printable UTF-8 name of at most 1 KiB.
+// LogStep requires a non-blank, printable UTF-8 name of at most 1 KiB.
 // Data may contain up to 128 KiB of printable UTF-8 text, tabs and line feeds.
-func (b *llbBridge) Log(ctx context.Context, name string, data []byte) error {
+func (b *provenanceBridge) LogStep(ctx context.Context, source reference.Named, name string, data []byte) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
@@ -86,6 +87,15 @@ func (b *llbBridge) Log(ctx context.Context, name string, data []byte) error {
 		return status.Error(codes.InvalidArgument, "invalid frontend log data")
 	}
 
+	// Attribute the step to the current invocation, even for nested solves.
+	// A gateway source can be a named context rather than a frontend image.
+	origin := "client"
+	if source != nil {
+		origin = reference.FamiliarString(source)
+	} else if b.req != nil {
+		origin = b.req.Frontend
+	}
+	name = "[frontend " + origin + "] " + name
 	size := len(name) + len(data)
 	b.logMu.Lock()
 	if b.logSteps >= maxFrontendLogSteps || b.logBytes+size > maxFrontendLogBytes {
