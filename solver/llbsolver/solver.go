@@ -172,6 +172,7 @@ func (s *Solver) bridge(b solver.Builder, opts ...bridgeOpt) *provenanceBridge {
 		eachWorker:                s.eachWorker,
 		resolveCacheImporterFuncs: s.resolveCacheImporterFuncs,
 		cms:                       map[string]solver.CacheManager{},
+		cacheCtx:                  context.Background(),
 		sm:                        s.sm,
 		provenanceStore:           s.provenanceStore,
 		proxyNetwork:              cfg.proxyNetwork,
@@ -269,6 +270,9 @@ func (s *Solver) Solve(ctx context.Context, id string, sessionID string, req fro
 
 	br := s.bridge(j, withBridgeProxyNetwork(proxyNetwork || s.proxyNetwork))
 	defer br.releaseProvenanceRefs()
+	// Imports are shared by all result proxies in this solve.
+	importCtx, cancelImports := context.WithCancelCause(ctx)
+	br.cacheCtx = importCtx
 	rootReq := req.Clone()
 	br.rootReq = &rootReq
 	var fwd gateway.LLBBridgeForwarder
@@ -286,6 +290,7 @@ func (s *Solver) Solve(ctx context.Context, id string, sessionID string, req fro
 	if !internal && s.history.Enabled() {
 		rec, err1 := s.recordBuildHistory(ctx, id, req, exp, j, usage)
 		if err1 != nil {
+			cancelImports(err1)
 			defer j.CloseProgress()
 			return nil, err1
 		}
@@ -302,6 +307,8 @@ func (s *Solver) Solve(ctx context.Context, id string, sessionID string, req fro
 		}()
 	}
 
+	// End unused imports before history waits for progress writers to close.
+	defer cancelImports(context.Canceled)
 	if fwd != nil {
 		var err error
 		select {

@@ -39,6 +39,7 @@ type llbBridge struct {
 	resolveCacheImporterFuncs map[string]remotecache.ResolveCacheImporterFunc
 	cms                       map[string]solver.CacheManager
 	cmsMu                     sync.Mutex
+	cacheCtx                  context.Context
 	sm                        *session.Manager
 	provenanceStore           *provenanceStore
 	proxyNetwork              bool
@@ -106,7 +107,7 @@ func (b *llbBridge) loadResult(ctx context.Context, def *pb.Definition, cacheImp
 			func(cmID string, im gw.CacheOptionsEntry) {
 				cm = newLazyCacheManager(cmID, func() (solver.CacheManager, error) {
 					var cmNew solver.CacheManager
-					if err := inBuilderContext(context.TODO(), b.builder, "importing cache manifest from "+cmID, "", func(ctx context.Context, jobCtx solver.JobContext) error {
+					if err := inBuilderContext(b.cacheCtx, b.builder, "importing cache manifest from "+cmID, "", func(ctx context.Context, jobCtx solver.JobContext) error {
 						resolveCI, ok := b.resolveCacheImporterFuncs[im.Type]
 						if !ok {
 							return errors.Errorf("unknown cache importer: %s", im.Type)
@@ -322,6 +323,10 @@ type lazyCacheManager struct {
 
 func (lcm *lazyCacheManager) ID() string {
 	return lcm.id
+}
+
+func (lcm *lazyCacheManager) Ready() <-chan struct{} {
+	return lcm.waitCh
 }
 
 func (lcm *lazyCacheManager) Query(inp []solver.CacheKeyWithSelector, inputIndex solver.Index, dgst digest.Digest, outputIndex solver.Index) ([]*solver.CacheKey, error) {

@@ -22,6 +22,33 @@ type combinedCacheManager struct {
 	idOnce sync.Once
 }
 
+// Lazy imports start before the solve. Wait for them outside the scheduler.
+func (cm *combinedCacheManager) pending() []<-chan struct{} {
+	var pending []<-chan struct{}
+	for _, c := range cm.cms {
+		if lazy, ok := c.(interface{ Ready() <-chan struct{} }); ok && c != cm.main {
+			ch := lazy.Ready()
+			select {
+			case <-ch:
+			default:
+				pending = append(pending, ch)
+			}
+		}
+	}
+	return pending
+}
+
+func (cm *combinedCacheManager) wait(ctx context.Context) (any, error) {
+	for _, ready := range cm.pending() {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	}
+	return nil, nil
+}
+
 func (cm *combinedCacheManager) ID() string {
 	cm.idOnce.Do(func() {
 		ids := make([]string, len(cm.cms))
