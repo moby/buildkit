@@ -40,7 +40,7 @@ ARG AZURITE_VERSION=3.38.0
 # renovate: datasource=github-tags depName=gotestyourself/gotestsum
 ARG GOTESTSUM_VERSION=v1.13.0
 # renovate: datasource=github-tags depName=go-delve/delve
-ARG DELVE_VERSION=v1.27.2
+ARG DELVE_VERSION=v1.28.0
 # renovate: datasource=docker depName=moby/moby-bin
 ARG DOCKER_VERSION=29.10
 ARG DOCKER_CLI_VERSION=${DOCKER_VERSION}
