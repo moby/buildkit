@@ -975,6 +975,76 @@ func TestMergeChainIDIncludesStargzTOC(t *testing.T) {
 	require.NotEqual(t, merged.(*immutableRef).getSnapshotID(), victim.(*immutableRef).getSnapshotID())
 }
 
+type failingCommitSnapshotter struct {
+	snapshot.MergeSnapshotter
+	err error
+}
+
+func (s failingCommitSnapshotter) Commit(context.Context, string, string, ...snapshots.Opt) error {
+	return s.err
+}
+
+func TestNewReleasesParentOnFinalizeError(t *testing.T) {
+	t.Parallel()
+
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+	co, cleanup, err := newCacheManager(ctx, t, cmOpt{})
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	cm := co.manager.(*cacheManager)
+
+	active, err := cm.New(ctx, nil, nil, CachePolicyRetain)
+	require.NoError(t, err)
+	parent, err := active.Commit(ctx)
+	require.NoError(t, err)
+	other := parent.Clone()
+
+	// Fail the lazy commit while another caller holds the same parent.
+	sn := cm.Snapshotter
+	commitErr := errors.New("commit failed")
+	cm.Snapshotter = failingCommitSnapshotter{sn, commitErr}
+	_, err = cm.New(ctx, parent, nil)
+	require.ErrorIs(t, err, commitErr)
+	cm.Snapshotter = sn
+
+	// The other caller can still create a child. Once it releases the
+	// child, the failed attempt must not keep the parent in use.
+	require.NoError(t, parent.Release(ctx))
+	child, err := cm.New(ctx, other, nil)
+	require.NoError(t, err)
+	require.NoError(t, other.Release(ctx))
+	checkDiskUsage(ctx, t, cm, 2, 0)
+	require.NoError(t, child.Release(ctx))
+	checkDiskUsage(ctx, t, cm, 0, 1)
+	ensurePrune(ctx, t, cm, 1, 0)
+	checkDiskUsage(ctx, t, cm, 0, 0)
+}
+
+func TestNewReleasesParentOnExtractError(t *testing.T) {
+	t.Parallel()
+
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+	co, cleanup, err := newCacheManager(ctx, t, cmOpt{})
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	cm := co.manager.(*cacheManager)
+
+	b, desc, err := mapToBlob(map[string]string{"foo": "bar"}, true)
+	require.NoError(t, err)
+	require.NoError(t, content.WriteBlob(ctx, co.cs, "parent", bytes.NewReader(b), desc))
+	parent, err := cm.GetByBlob(ctx, desc, nil)
+	require.NoError(t, err)
+
+	// Wrap the ref to exercise the Get path instead of Clone.
+	cm.Applier = nil
+	_, err = cm.New(ctx, struct{ ImmutableRef }{parent}, nil)
+	require.ErrorContains(t, err, "unlazy requires an applier")
+	require.NoError(t, parent.Release(ctx))
+	checkDiskUsage(ctx, t, cm, 0, 1)
+	ensurePrune(ctx, t, cm, 1, 0)
+	checkDiskUsage(ctx, t, cm, 0, 0)
+}
+
 func TestSnapshotExtract(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")

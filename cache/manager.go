@@ -652,6 +652,13 @@ func (cm *cacheManager) New(ctx context.Context, s ImmutableRef, sess session.Gr
 			}
 			parent = p.(*immutableRef)
 		}
+		// Keep the parent ref only if ownership passes to the new record.
+		defer func() {
+			if err != nil {
+				_ = parent.Release(context.WithoutCancel(ctx))
+			}
+		}()
+
 		if err := parent.Finalize(ctx); err != nil {
 			return nil, err
 		}
@@ -660,12 +667,6 @@ func (cm *cacheManager) New(ctx context.Context, s ImmutableRef, sess session.Gr
 		}
 		parentSnapshotID = parent.getSnapshotID()
 	}
-
-	defer func() {
-		if err != nil && parent != nil {
-			parent.Release(context.WithoutCancel(ctx))
-		}
-	}()
 
 	l, err := cm.LeaseManager.Create(ctx, func(l *leases.Lease) error {
 		l.ID = id
