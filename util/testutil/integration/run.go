@@ -236,7 +236,7 @@ func Run(t *testing.T, testCases []Test, opt ...TestOpt) {
 						ctx, cancel := context.WithCancelCause(ctx)
 						defer func() { cancel(errors.WithStack(context.Canceled)) }()
 
-						sb, closer, err := newSandbox(ctx, t, br, getMirror(ctx), mv)
+						sb, closer, err := newSandbox(ctx, t, br, getMirror(ctx, t), mv)
 						require.NoError(t, err)
 						t.Cleanup(func() {
 							if closer != nil {
@@ -402,17 +402,27 @@ func WriteConfig(updaters []ConfigUpdater) (_ string, _ func() error, err error)
 	return filepath.Join(tmpdir, buildkitdConfigFile), deferF.F(), nil
 }
 
-func lazyMirrorRunnerFunc(t *testing.T, images map[string]string) func(context.Context) string {
+func lazyMirrorRunnerFunc(t *testing.T, images map[string]string) func(context.Context, *testing.T) string {
 	var once sync.Once
 	var mirror string
-	return func(ctx context.Context) string {
+	var setupErr error
+	return func(ctx context.Context, subtestT *testing.T) string {
 		once.Do(func() {
 			m, err := RunMirror()
-			require.NoError(t, err)
-			require.NoError(t, m.AddImages(ctx, t, images))
+			if err != nil {
+				setupErr = err
+				return
+			}
+			if err := m.AddImages(ctx, t, images); err != nil {
+				setupErr = err
+				_ = m.Close()
+				return
+			}
 			t.Cleanup(func() { _ = m.Close() })
 			mirror = m.Host
 		})
+		// report setup failure on the calling subtest (not the parent `t`, which is not safe to fail from a subtest's goroutine), and on every subtest that asks for the mirror, not just the first
+		require.NoError(subtestT, setupErr)
 		return mirror
 	}
 }
