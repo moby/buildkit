@@ -95,6 +95,7 @@ type WorkerOpt struct {
 	ResourceMonitor      *resources.Monitor
 	CDIManager           *cdidevices.Manager
 	UseCommonSnapshotIDs bool
+	HostCacheMounts      *mounts.HostCacheMounts
 }
 
 // Worker is a local worker instance with dedicated snapshotter, cache, and so on.
@@ -291,6 +292,10 @@ func (w *Worker) CDIManager() *cdidevices.Manager {
 	return w.WorkerOpt.CDIManager
 }
 
+func (w *Worker) HostCacheMounts() *mounts.HostCacheMounts {
+	return w.WorkerOpt.HostCacheMounts
+}
+
 func (w *Worker) ID() string {
 	return w.WorkerOpt.ID
 }
@@ -448,6 +453,16 @@ func (w *Worker) ResolveOp(v solver.Vertex, s frontend.FrontendLLBBridge, sm *se
 }
 
 func (w *Worker) PruneCacheMounts(ctx context.Context, ids map[string]bool) error {
+	if err := w.pruneSnapshotCacheMounts(ctx, ids); err != nil {
+		return err
+	}
+	// Resetting a host cache mount can wait for another daemon's lock; doing it
+	// outside the snapshot cache mount lock keeps that wait from blocking
+	// unrelated cache mounts.
+	return w.WorkerOpt.HostCacheMounts.Prune(ctx, ids)
+}
+
+func (w *Worker) pruneSnapshotCacheMounts(ctx context.Context, ids map[string]bool) error {
 	mu := mounts.CacheMountsLocker()
 	mu.Lock()
 	defer mu.Unlock()
