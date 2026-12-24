@@ -63,6 +63,7 @@ var allTests = []func(t *testing.T, sb integration.Sandbox){
 	testExecNegativeMountInput,
 	testCgroupParent,
 	testLinuxResources,
+	testLinuxResourcesIgnoredWarning,
 	testPassthroughOp,
 	testRelativeMountpoint,
 	testRelativeWorkDir,
