@@ -85,6 +85,7 @@ var allTests = []func(t *testing.T, sb integration.Sandbox){
 	testInvalidExporter,
 	testLazyImagePush,
 	testOCIExporter,
+	testExportAnnotationsSinglePlatform,
 	testOCIExporterScratchLayers,
 	testOCIExporterContentStore,
 	testPullWithDigestCheck,

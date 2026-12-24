@@ -1537,6 +1537,106 @@ func testOCIExporter(t *testing.T, sb integration.Sandbox) {
 	checkAllReleasable(t, c, sb, true)
 }
 
+// testExportAnnotationsSinglePlatform verifies that platform-qualified manifest
+// annotations are applied when a single platform is exported.
+// https://github.com/moby/buildkit/issues/7479
+func testExportAnnotationsSinglePlatform(t *testing.T, sb integration.Sandbox) {
+	workers.CheckFeatureCompat(t, sb, workers.FeatureOCIExporter)
+	requiresLinux(t)
+	c, err := New(sb.Context(), sb.Address())
+	require.NoError(t, err)
+	defer c.Close()
+
+	frontend := func(ctx context.Context, c gateway.Client) (*gateway.Result, error) {
+		st := llb.Scratch()
+		def, err := st.Marshal(sb.Context())
+		require.NoError(t, err)
+
+		r, err := c.Solve(ctx, gateway.SolveRequest{
+			Definition: def.ToPB(),
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		ref, err := r.SingleRef()
+		if err != nil {
+			return nil, err
+		}
+
+		plat := platforms.MustParse("linux/amd64")
+		img := ocispecs.Image{
+			Platform: plat,
+		}
+		config, err := json.Marshal(img)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to marshal image config")
+		}
+
+		res := gateway.NewResult()
+		res.AddRef("linux/amd64", ref)
+		res.AddMeta(fmt.Sprintf("%s/%s", exptypes.ExporterImageConfigKey, "linux/amd64"), config)
+
+		expPlatforms := &exptypes.Platforms{
+			Platforms: []exptypes.Platform{
+				{
+					ID:       "linux/amd64",
+					Platform: plat,
+				},
+			},
+		}
+		dt, err := json.Marshal(expPlatforms)
+		if err != nil {
+			return nil, err
+		}
+		res.AddMeta(exptypes.ExporterPlatformsKey, dt)
+
+		return res, nil
+	}
+
+	destDir := t.TempDir()
+	out := filepath.Join(destDir, "out.tar")
+	outW, err := os.Create(out)
+	require.NoError(t, err)
+
+	_, err = c.Build(sb.Context(), SolveOpt{
+		Exports: []ExportEntry{
+			{
+				Type: ExporterOCI,
+				Attrs: map[string]string{
+					"annotation-manifest[linux/amd64].org.opencontainers.image.title":    "amd64 title",
+					"annotation-manifest.org.opencontainers.image.description":           "generic description",
+					"annotation-manifest-descriptor[linux/amd64].example.com/descriptor": "amd64 descriptor",
+					"annotation-manifest-descriptor.example.com/generic-descriptor":      "generic descriptor",
+				},
+				Output: fixedWriteCloser(outW),
+			},
+		},
+	}, "", frontend, nil)
+	require.NoError(t, err)
+
+	dt, err := os.ReadFile(out)
+	require.NoError(t, err)
+
+	m, err := testutil.ReadTarToMap(dt, false)
+	require.NoError(t, err)
+
+	var index ocispecs.Index
+	err = json.Unmarshal(m[ocispecs.ImageIndexFile].Data, &index)
+	require.NoError(t, err)
+	require.Equal(t, 1, len(index.Manifests))
+	require.Equal(t, "amd64 descriptor", index.Manifests[0].Annotations["example.com/descriptor"])
+	require.Equal(t, "generic descriptor", index.Manifests[0].Annotations["example.com/generic-descriptor"])
+
+	var mfst ocispecs.Manifest
+	err = json.Unmarshal(m[ocispecs.ImageBlobsDir+"/sha256/"+index.Manifests[0].Digest.Hex()].Data, &mfst)
+	require.NoError(t, err)
+	require.Equal(t, "amd64 title", mfst.Annotations["org.opencontainers.image.title"])
+	require.Equal(t, "generic description", mfst.Annotations["org.opencontainers.image.description"])
+
+	checkAllReleasable(t, c, sb, true)
+}
+
 func testOCIExporterContentStore(t *testing.T, sb integration.Sandbox) {
 	workers.CheckFeatureCompat(t, sb, workers.FeatureOCIExporter)
 	requiresLinux(t)

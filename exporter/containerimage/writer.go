@@ -180,7 +180,12 @@ func (ic *ImageWriter) Commit(ctx context.Context, inp *exporter.Source, session
 			committedRemotes.SetRef(remote)
 		}
 
-		annotations := opts.Annotations.Platform(nil)
+		var annotations *Annotations
+		if p != nil {
+			annotations = opts.Annotations.Platform(&p.Platform)
+		} else {
+			annotations = opts.Annotations.Platform(nil)
+		}
 		if len(annotations.Index) > 0 || len(annotations.IndexDescriptor) > 0 {
 			return nil, nil, errors.Errorf("index annotations not supported for single platform export")
 		}
