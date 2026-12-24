@@ -6,10 +6,10 @@ import (
 	"context"
 	"io"
 
+	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/diff"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/pkg/archive"
-	digest "github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/pkg/errors"
 
@@ -31,14 +31,27 @@ func (s *winApplier) apply(ctx context.Context, desc ocispecs.Descriptor, mounts
 		return s.a.Apply(ctx, desc, mounts, opts...)
 	}
 
-	var ocidesc ocispecs.Descriptor
-	if err := mount.WithTempMount(ctx, mounts, func(root string) error {
-		ra, err := s.cs.ReaderAt(ctx, desc)
-		if err != nil {
-			return errors.Wrap(err, "get reader from content store")
-		}
-		defer ra.Close()
+	ra, err := s.cs.ReaderAt(ctx, desc)
+	if err != nil {
+		return ocispecs.Descriptor{}, errors.Wrap(err, "get reader from content store")
+	}
+	defer ra.Close()
+	if desc.Size > 0 && ra.Size() != desc.Size {
+		return ocispecs.Descriptor{}, errors.Errorf("nydus blob size mismatch: expected %d, got %d", desc.Size, ra.Size())
+	}
+	if err := desc.Digest.Validate(); err != nil {
+		return ocispecs.Descriptor{}, errors.Wrap(err, "invalid nydus blob digest")
+	}
+	// Nydus defines its diffID over the encoded blob, not the reconstructed tar.
+	verifiedDigest, err := desc.Digest.Algorithm().FromReader(content.NewReader(ra))
+	if err != nil {
+		return ocispecs.Descriptor{}, errors.Wrap(err, "verify nydus blob")
+	}
+	if verifiedDigest != desc.Digest {
+		return ocispecs.Descriptor{}, errors.Errorf("nydus blob digest mismatch: expected %s, got %s", desc.Digest, verifiedDigest)
+	}
 
+	if err := mount.WithTempMount(ctx, mounts, func(root string) error {
 		pr, pw := io.Pipe()
 		go func() {
 			defer pw.Close()
@@ -48,19 +61,11 @@ func (s *winApplier) apply(ctx context.Context, desc ocispecs.Descriptor, mounts
 		}()
 		defer pr.Close()
 
-		digester := digest.Canonical.Digester()
-		rc := &readCounter{
-			r: io.TeeReader(pr, digester.Hash()),
-		}
-
-		if _, err := archive.Apply(ctx, root, rc); err != nil {
+		if _, err := archive.Apply(ctx, root, pr); err != nil {
 			return errors.Wrap(err, "apply nydus blob")
 		}
-
-		ocidesc = ocispecs.Descriptor{
-			MediaType: ocispecs.MediaTypeImageLayer,
-			Size:      rc.c,
-			Digest:    digester.Digest(),
+		if _, err := io.Copy(io.Discard, pr); err != nil {
+			return errors.Wrap(err, "finish unpacking nydus blob")
 		}
 
 		return nil
@@ -68,5 +73,9 @@ func (s *winApplier) apply(ctx context.Context, desc ocispecs.Descriptor, mounts
 		return ocispecs.Descriptor{}, err
 	}
 
-	return ocidesc, nil
+	return ocispecs.Descriptor{
+		MediaType: nydusify.MediaTypeNydusBlob,
+		Size:      ra.Size(),
+		Digest:    verifiedDigest,
+	}, nil
 }
