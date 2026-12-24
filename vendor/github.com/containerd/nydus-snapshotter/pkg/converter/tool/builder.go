@@ -294,6 +294,10 @@ func Merge(option MergeOption) ([]digest.Digest, error) {
 }
 
 func Unpack(option UnpackOption) error {
+	return UnpackWithContext(context.Background(), option)
+}
+
+func UnpackWithContext(ctx context.Context, option UnpackOption) error {
 	args := []string{
 		"unpack",
 		"--log-level",
@@ -336,7 +340,9 @@ func Unpack(option UnpackOption) error {
 		args = append(args, "--blob", option.BlobPath)
 	}
 
-	ctx := context.Background()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var cancel context.CancelFunc
 	if option.Timeout != nil {
 		ctx, cancel = context.WithTimeout(ctx, *option.Timeout)
