@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 
+	"github.com/distribution/reference"
 	"github.com/moby/buildkit/client/llb/sourceresolver"
 	"github.com/moby/buildkit/executor"
 	gw "github.com/moby/buildkit/frontend/gateway/client"
@@ -33,6 +34,12 @@ type FrontendLLBBridge interface {
 	sourceresolver.MetaResolver
 	Solve(ctx context.Context, req SolveRequest, sid string) (*Result, error)
 	Warn(ctx context.Context, dgst digest.Digest, msg string, opts WarnOpts) error
+}
+
+// Logger is an optional bridge for frontend progress. The gateway supplies
+// the resolved image reference when the frontend runs from an image.
+type Logger interface {
+	LogStep(ctx context.Context, source reference.Named, name string, data []byte) error
 }
 
 type SolveRequest = gw.SolveRequest

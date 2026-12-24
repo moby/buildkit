@@ -135,6 +135,7 @@ var allTests = integration.TestFuncs(
 	testDockerignore,
 	testDockerignoreInvalid,
 	testDockerignoreOverride,
+	testDockerignoreProgress,
 
 	// dockerfile_filesize_test.go
 	testDockerfileTooLarge,

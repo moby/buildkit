@@ -1,6 +1,7 @@
 package dockerui
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/containerd/platforms"
@@ -100,6 +101,20 @@ func TestNormalizePlatform(t *testing.T) {
 		// the ID needs to always be formatall(normalize(p))
 		require.Equal(t, platforms.FormatAll(platforms.Normalize(tc.p)), tc.expected.ID)
 	}
+}
+
+func TestDockerignoreLogData(t *testing.T) {
+	patterns := []string{"*.tmp", "!keep.tmp", "a\x1b[2J", "b\xff"}
+	require.Equal(t, "*.tmp\n!keep.tmp\n\"a\\x1b[2J\"\n\"b\\xff\"\n", string(dockerignoreLogData(patterns)))
+
+	// A full entry fits exactly. One more pattern requires a truncation notice.
+	line := strings.Repeat("x", (32<<10)-1)
+	patterns = []string{line, line, line, line}
+	require.Equal(t, strings.Repeat(line+"\n", 4), string(dockerignoreLogData(patterns)))
+	require.Equal(t, strings.Repeat(line+"\n", 3)+"... (additional patterns omitted)\n", string(dockerignoreLogData(append(patterns, "last"))))
+
+	patterns = []string{line, line, line, line[2:], "x"}
+	require.Equal(t, strings.Join(patterns, "\n")+"\n", string(dockerignoreLogData(patterns)))
 }
 
 func TestGitDebugCommandsBuildArg(t *testing.T) {

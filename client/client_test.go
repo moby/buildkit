@@ -312,6 +312,7 @@ func TestClientGatewayIntegration(t *testing.T) {
 		testClientGatewayEmptyImageExec,
 		testClientGatewayEmptySolve,
 		testClientGatewayFailedSolve,
+		testClientGatewayLog,
 		testClientGatewayNilResult,
 		testClientGatewaySolve,
 		testClientSlowCacheRootfsRef,

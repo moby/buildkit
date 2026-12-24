@@ -43,6 +43,8 @@ service LLBBridge {
 
 	// apicaps:CapGatewayWarnings
 	rpc Warn(WarnRequest) returns (WarnResponse);
+	// apicaps:CapGatewayLog
+	rpc Log(LogRequest) returns (LogResponse);
 }
 
 message Result {
@@ -405,3 +407,11 @@ message Descriptor {
 	int64 size = 3;
 	map<string, string> annotations = 5;
 }
+
+// Each request reports one complete frontend progress step.
+message LogRequest {
+	string name = 1;
+	bytes data = 2;
+}
+
+message LogResponse{}

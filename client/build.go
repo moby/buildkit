@@ -222,3 +222,8 @@ func (g *gatewayClientForBuild) Warn(ctx context.Context, in *gatewayapi.WarnReq
 	ctx = buildid.AppendToOutgoingContext(ctx, g.buildID)
 	return g.gateway.Warn(ctx, in)
 }
+
+func (g *gatewayClientForBuild) Log(ctx context.Context, in *gatewayapi.LogRequest, opts ...grpc.CallOption) (*gatewayapi.LogResponse, error) {
+	ctx = buildid.AppendToOutgoingContext(ctx, g.buildID)
+	return g.gateway.Log(ctx, in, opts...)
+}

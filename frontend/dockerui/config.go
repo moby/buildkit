@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
@@ -16,7 +17,9 @@ import (
 	"github.com/moby/buildkit/frontend/attestations"
 	"github.com/moby/buildkit/frontend/dockerfile/linter"
 	"github.com/moby/buildkit/frontend/gateway/client"
+	gwpb "github.com/moby/buildkit/frontend/gateway/pb"
 	"github.com/moby/buildkit/solver/pb"
+	"github.com/moby/buildkit/util/bkmaps"
 	"github.com/moby/buildkit/util/flightcontrol"
 	"github.com/moby/patternmatcher/ignorefile"
 	digest "github.com/opencontainers/go-digest"
@@ -97,6 +100,8 @@ type Client struct {
 	dockerignore     []byte
 	dockerignoreMu   sync.Mutex
 	dockerignoreName string
+	dockerignoreRef  client.Reference
+	loggedIgnores    bkmaps.SyncMap[string, struct{}]
 }
 
 type SBOM struct {
@@ -424,6 +429,7 @@ func (bc *Client) ReadEntrypoint(ctx context.Context, lang string, opts ...llb.L
 	if err == nil {
 		bc.dockerignore = dt
 		bc.dockerignoreName = bctx.filename + ".dockerignore"
+		bc.dockerignoreRef = ref
 	} else if isFileTooLarge(err) {
 		return nil, err
 	}
@@ -580,6 +586,7 @@ func (bc *Client) dockerIgnorePatterns(ctx context.Context, bctx *buildContext) 
 		}
 		bc.dockerignore = dt
 		bc.dockerignoreName = DefaultDockerignoreName
+		bc.dockerignoreRef = ref
 	}
 	var err error
 	var excludes []string
@@ -588,6 +595,67 @@ func (bc *Client) dockerIgnorePatterns(ctx context.Context, bctx *buildContext) 
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed parsing %s", bc.dockerignoreName)
 		}
+		bc.logDockerignore(ctx, bc.dockerignoreRef, bc.dockerignoreName, "", excludes)
 	}
 	return excludes, nil
+}
+
+func (bc *Client) logDockerignore(ctx context.Context, ref client.Reference, filename, contextName string, patterns []string) {
+	logger, ok := bc.client.(client.Logger)
+	if !ok || len(patterns) == 0 || !bc.bopts.Caps.Contains(gwpb.CapGatewayLog) {
+		return
+	}
+
+	// Linting, context loading and multiple platforms can all use the same file.
+	if _, loaded := bc.loggedIgnores.LoadOrStore(contextName, struct{}{}); loaded {
+		return
+	}
+
+	// ReadFile and StatFile follow symlinks. Check the directory entry so
+	// an ignore file that's itself a symlink can't expose its target in logs.
+	dir, base := path.Split(filename)
+	req := client.ReadDirRequest{Path: dir}
+	// A glob can cause ReadDir to walk the entire subtree.
+	if !strings.ContainsAny(base, `*?[]^\`) && !strings.HasPrefix(base, "!") {
+		req.IncludePattern = base
+	}
+	entries, err := ref.ReadDir(ctx, req)
+	if err != nil {
+		bc.loggedIgnores.Delete(contextName)
+		return
+	}
+	for _, entry := range entries {
+		if entry.Path != base || entry.Linkname != "" {
+			continue
+		}
+		name := "patterns from " + filename
+		if contextName != "" {
+			name += " for context " + contextName
+		}
+		// Logging failures must never affect context filtering.
+		_ = logger.Log(ctx, name, dockerignoreLogData(patterns))
+		return
+	}
+}
+
+// Keep one gateway log entry per file and truncate at a pattern boundary.
+func dockerignoreLogData(patterns []string) []byte {
+	const maxSize = 128 << 10
+	const truncated = "... (additional patterns omitted)\n"
+	var data bytes.Buffer
+	for _, pattern := range patterns {
+		if !utf8.ValidString(pattern) || strings.ContainsFunc(pattern, func(r rune) bool { return !strconv.IsPrint(r) }) {
+			pattern = strconv.Quote(pattern)
+		}
+		if data.Len()+len(pattern)+1 > maxSize {
+			if data.Len() > maxSize-len(truncated) {
+				data.Truncate(bytes.LastIndexByte(data.Bytes()[:maxSize-len(truncated)], '\n') + 1)
+			}
+			data.WriteString(truncated)
+			break
+		}
+		data.WriteString(pattern)
+		data.WriteByte('\n')
+	}
+	return data.Bytes()
 }

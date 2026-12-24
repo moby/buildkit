@@ -144,6 +144,7 @@ func (gf *gatewayFrontend) Solve(ctx context.Context, llbBridge frontend.Fronten
 		return nil, err
 	}
 	var st *llb.State
+	var logSource reference.Named
 	if nc != nil {
 		var dockerImage *dockerspec.DockerOCIImage
 		st, dockerImage, err = nc.Load(ctx)
@@ -170,6 +171,7 @@ func (gf *gatewayFrontend) Solve(ctx context.Context, llbBridge frontend.Fronten
 		if err != nil {
 			return nil, err
 		}
+		logSource = sourceRef
 
 		mfstDigest = dgst
 
@@ -278,7 +280,7 @@ func (gf *gatewayFrontend) Solve(ctx context.Context, llbBridge frontend.Fronten
 		}
 	}
 
-	lbf, ctx := serveLLBBridgeForwarder(ctx, llbBridge, exec, gf.workers, inputs, sid, sm)
+	lbf, ctx := serveLLBBridgeForwarder(ctx, llbBridge, exec, gf.workers, inputs, sid, sm, logSource)
 	defer lbf.Discard()
 	defer lbf.conn.Close()
 	// The executor may pass these fds directly to the frontend process, so
@@ -494,9 +496,10 @@ func newBridgeForwarder(ctx context.Context, llbBridge frontend.FrontendLLBBridg
 	return lbf
 }
 
-func serveLLBBridgeForwarder(ctx context.Context, llbBridge frontend.FrontendLLBBridge, exec executor.Executor, workers worker.Infos, inputs map[string]*opspb.Definition, sid string, sm *session.Manager) (*llbBridgeForwarder, context.Context) {
+func serveLLBBridgeForwarder(ctx context.Context, llbBridge frontend.FrontendLLBBridge, exec executor.Executor, workers worker.Infos, inputs map[string]*opspb.Definition, sid string, sm *session.Manager, logSource reference.Named) (*llbBridgeForwarder, context.Context) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	lbf := newBridgeForwarder(ctx, llbBridge, exec, workers, inputs, sid, sm)
+	lbf.logSource = logSource
 	lbf.pipe = newPipe()
 	serverOpt := []grpc.ServerOption{
 		grpc.UnaryInterceptor(grpcerrors.UnaryServerInterceptor),
@@ -605,6 +608,7 @@ type llbBridgeForwarder struct {
 	newContainer func(context.Context, container.NewContainerRequest) (gwclient.Container, error)
 	callCtx      context.Context
 	llbBridge    frontend.FrontendLLBBridge
+	logSource    reference.Named
 	refs         map[string]solver.ResultProxy
 	resultByID   map[string]solver.Result
 	discarded    bool
@@ -1441,6 +1445,15 @@ func (lbf *llbBridgeForwarder) ReleaseContainer(ctx context.Context, in *pb.Rele
 	}
 	err := ctr.Release(ctx)
 	return &pb.ReleaseContainerResponse{}, stack.Enable(err)
+}
+
+func (lbf *llbBridgeForwarder) Log(ctx context.Context, in *pb.LogRequest) (*pb.LogResponse, error) {
+	if logger, ok := lbf.llbBridge.(frontend.Logger); ok {
+		if err := logger.LogStep(ctx, lbf.logSource, in.Name, in.Data); err != nil {
+			return nil, err
+		}
+	}
+	return &pb.LogResponse{}, nil
 }
 
 func (lbf *llbBridgeForwarder) Warn(ctx context.Context, in *pb.WarnRequest) (*pb.WarnResponse, error) {
