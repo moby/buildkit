@@ -74,7 +74,8 @@ func (nc *NamedContext) load(ctx context.Context, count int) (*llb.State, *docke
 		vv[0] = "git"
 	}
 
-	switch vv[0] {
+	// URL schemes are case-insensitive (RFC 3986)
+	switch strings.ToLower(vv[0]) {
 	case "docker-image":
 		ref := strings.TrimPrefix(vv[1], "//")
 		if ref == EmptyImageName {
@@ -140,7 +141,7 @@ func (nc *NamedContext) load(ctx context.Context, count int) (*llb.State, *docke
 			*opt.CaptureDigest = dgst
 		}
 		return &st, &img, nil
-	case "git":
+	case "git", "git+http", "git+https":
 		st, ok, err := DetectGitContext(nc.input, nil, gitSourceOpts(nc.bc.GitAdvice, nc.bc.GitDebugCommands)...)
 		if !ok {
 			return nil, nil, errors.Errorf("invalid git context %s", nc.input)
