@@ -2,6 +2,7 @@ package solver
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,6 +48,8 @@ type edge struct {
 	deps        []*dep
 
 	cacheMapReq        pipeReceiver
+	importReq          pipeReceiver
+	deferredCache      *combinedCacheManager
 	cacheMapDone       bool
 	cacheMapIndex      int
 	cacheMapDigests    []digest.Digest
@@ -194,6 +197,24 @@ func (e *edge) updateIncoming(req pipeSender) {
 	req.Update(&e.edgeState)
 }
 
+func (e *edge) queryCache() CacheManager {
+	if e.deferredCache != nil {
+		return e.deferredCache.main
+	}
+	cache := e.op.Cache().CacheManager
+	if cm, ok := cache.(*combinedCacheManager); ok && cm.main != nil {
+		// Session-specific source keys are never exported.
+		if len(e.deps) == 0 && strings.HasPrefix(e.cacheMap.Digest.String(), "random:") {
+			return cm.main
+		}
+		if len(cm.pending()) != 0 {
+			e.deferredCache = cm
+			return cm.main
+		}
+	}
+	return cache
+}
+
 // probeCache is called with unprocessed cache keys for dependency
 // if the key could match the edge, the cacheRecords for dependency are filled
 func (e *edge) probeCache(d *dep, depKeys []CacheKeyWithSelector) bool {
@@ -203,7 +224,7 @@ func (e *edge) probeCache(d *dep, depKeys []CacheKeyWithSelector) bool {
 	if e.op.IgnoreCache() {
 		return false
 	}
-	keys, err := e.op.Cache().Query(depKeys, d.index, e.cacheMap.Digest, e.edge.Index)
+	keys, err := e.queryCache().Query(depKeys, d.index, e.cacheMap.Digest, e.edge.Index)
 	if err != nil {
 		e.err = errors.Wrap(err, "error on cache query")
 	}
@@ -339,6 +360,12 @@ func (e *edge) unpark(incoming []pipeSender, updates, allPipes []pipeReceiver, f
 	if done {
 		return
 	}
+	if e.needsImport() {
+		if e.importReq == nil {
+			e.importReq = f.NewFuncRequest(e.deferredCache.wait)
+		}
+		return
+	}
 
 	cacheMapReq := false
 	// set up new outgoing requests if needed
@@ -394,6 +421,27 @@ func (e *edge) processUpdates(updates []pipe.Receiver[*edgeRequest, any]) {
 
 // processUpdate is called by unpark for every updated pipe request
 func (e *edge) processUpdate(upt pipeReceiver) (depChanged bool) {
+	if upt == e.importReq && upt.Status().Completed {
+		e.importReq = nil
+		if upt.Status().Err != nil {
+			return false
+		}
+		cm := e.deferredCache
+		e.deferredCache = nil
+		e.noCacheMatchPossible = false
+		for _, dgst := range e.cacheMapDigests {
+			e.probeRoot(&combinedCacheManager{cms: cm.cms[1:]}, dgst)
+		}
+		for i, dep := range e.deps {
+			e.probeCache(dep, withSelector(dep.keys, e.cacheMap.Deps[i].Selector))
+			if dep.slowCacheKey != nil {
+				e.probeSlowCache(dep)
+			}
+			e.checkDepMatchPossible(dep)
+		}
+		return true
+	}
+
 	// response for cachemap request
 	if upt == e.cacheMapReq && upt.Status().Completed {
 		e.processCacheMapReq()
@@ -412,9 +460,9 @@ func (e *edge) processUpdate(upt pipeReceiver) (depChanged bool) {
 	}
 
 	// response for result based cache function
-	for i, dep := range e.deps {
+	for _, dep := range e.deps {
 		if upt == dep.slowCacheReq && upt.Status().Completed {
-			e.processDepSlowCacheReq(i, dep)
+			e.processDepSlowCacheReq(dep)
 			return true
 		}
 	}
@@ -569,6 +617,30 @@ func (e *edge) recalcCurrentState() {
 	}
 }
 
+func (e *edge) probeRoot(cache CacheManager, dgst digest.Digest) {
+	keys, err := cache.Query(nil, 0, dgst, e.edge.Index)
+	if err != nil {
+		bklog.G(context.TODO()).Error(errors.Wrap(err, "invalid query response")) // make the build fail for this error
+	} else {
+		for _, k := range keys {
+			k.vtx = e.edge.Vertex.Digest()
+			records, err := e.op.Cache().Records(context.Background(), k)
+			if err != nil {
+				bklog.G(context.TODO()).Errorf("error receiving cache records: %v", err)
+				continue
+			}
+
+			for _, r := range records {
+				if _, tried := e.cacheRecordsLoaded[r.ID]; !tried {
+					e.cacheRecords[r.ID] = r
+				}
+			}
+
+			e.keys = append(e.keys, e.makeExportable(k, records))
+		}
+	}
+}
+
 func (e *edge) processCacheMapReq() {
 	upt := e.cacheMapReq
 	if err := upt.Status().Err; err != nil {
@@ -586,25 +658,7 @@ func (e *edge) processCacheMapReq() {
 	if len(e.deps) == 0 {
 		e.cacheMapDigests = append(e.cacheMapDigests, e.cacheMap.Digest)
 		if !e.op.IgnoreCache() {
-			keys, err := e.op.Cache().Query(nil, 0, e.cacheMap.Digest, e.edge.Index)
-			if err != nil {
-				bklog.G(context.TODO()).Error(errors.Wrap(err, "invalid query response")) // make the build fail for this error
-			} else {
-				for _, k := range keys {
-					k.vtx = e.edge.Vertex.Digest()
-					records, err := e.op.Cache().Records(context.Background(), k)
-					if err != nil {
-						bklog.G(context.TODO()).Errorf("error receiving cache records: %v", err)
-						continue
-					}
-
-					for _, r := range records {
-						e.cacheRecords[r.ID] = r
-					}
-
-					e.keys = append(e.keys, e.makeExportable(k, records))
-				}
-			}
+			e.probeRoot(e.queryCache(), e.cacheMap.Digest)
 		}
 		e.state = edgeStatusCacheSlow
 	}
@@ -700,7 +754,19 @@ func (e *edge) processDepReq(dep *dep) (depChanged bool) {
 	return depChanged
 }
 
-func (e *edge) processDepSlowCacheReq(index int, dep *dep) {
+func (e *edge) probeSlowCache(dep *dep) {
+	slowKeyExp := CacheKeyWithSelector{CacheKey: *dep.slowCacheKey}
+	defKeys := make([]CacheKeyWithSelector, 0, len(dep.result.CacheKeys()))
+	for _, dk := range dep.result.CacheKeys() {
+		defKeys = append(defKeys, CacheKeyWithSelector{CacheKey: dk, Selector: e.cacheMap.Deps[dep.index].Selector})
+	}
+	dep.slowCacheFoundKey = e.probeCache(dep, []CacheKeyWithSelector{slowKeyExp}) || dep.slowCacheFoundKey
+
+	// connect def key to slow key
+	e.queryCache().Query(append(defKeys, slowKeyExp), dep.index, e.cacheMap.Digest, e.edge.Index)
+}
+
+func (e *edge) processDepSlowCacheReq(dep *dep) {
 	upt := dep.slowCacheReq
 	if err := upt.Status().Err; err != nil {
 		dep.slowCacheReq = nil
@@ -712,21 +778,18 @@ func (e *edge) processDepSlowCacheReq(index int, dep *dep) {
 		if e.cacheMap.Deps[int(dep.index)].ComputeDigestFunc != nil && dgst != "" {
 			k := NewCacheKey(dgst, "", -1)
 			dep.slowCacheKey = &ExportableCacheKey{CacheKey: k, Exporter: &exporter{k: k}}
-			slowKeyExp := CacheKeyWithSelector{CacheKey: *dep.slowCacheKey}
-			defKeys := make([]CacheKeyWithSelector, 0, len(dep.result.CacheKeys()))
-			for _, dk := range dep.result.CacheKeys() {
-				defKeys = append(defKeys, CacheKeyWithSelector{CacheKey: dk, Selector: e.cacheMap.Deps[index].Selector})
-			}
-			dep.slowCacheFoundKey = e.probeCache(dep, []CacheKeyWithSelector{slowKeyExp})
-
-			// connect def key to slow key
-			e.op.Cache().Query(append(defKeys, slowKeyExp), dep.index, e.cacheMap.Digest, e.edge.Index)
+			e.probeSlowCache(dep)
 		}
 
 		dep.slowCacheComplete = true
 		e.keysDidChange = true
 		e.checkDepMatchPossible(dep) // not matching key here doesn't set nocachematch possible to true
 	}
+}
+
+// A local key can have no records, or every local load may have failed.
+func (e *edge) needsImport() bool {
+	return e.deferredCache != nil && e.state == edgeStatusCacheSlow && e.err == nil && len(e.cacheRecords) == 0
 }
 
 // respondToIncoming responds to all incoming requests. completing or
@@ -759,6 +822,16 @@ func (e *edge) respondToIncoming(incoming []pipeSender, allPipes []pipeReceiver)
 				}
 			}
 		}
+	}
+
+	// Don't publish a miss to consumers until the imported keys are known.
+	if !allCanceled && e.needsImport() {
+		for i, req := range incoming {
+			if canceled[i] {
+				e.finishIncoming(req)
+			}
+		}
+		return desiredState, false
 	}
 
 	// do not set allIncomingCanComplete if active ongoing can modify the state

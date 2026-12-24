@@ -1102,7 +1102,7 @@ type activeOp interface {
 	LoadCache(ctx context.Context, rec *CacheRecord) (Result, func(context.Context) context.Context, error)
 	Exec(ctx context.Context, inputs []Result) (outputs []Result, exporters []ExportableCacheKey, ctxOpts func(context.Context) context.Context, err error)
 	IgnoreCache() bool
-	Cache() CacheManager
+	Cache() *cacheWithCacheOpts
 	CalcSlowCache(context.Context, Index, PreprocessFunc, ResultBasedCacheFunc, Result) (digest.Digest, error)
 }
 
@@ -1150,7 +1150,7 @@ func (s *sharedOp) IgnoreCache() bool {
 	return s.st.vtx.Options().IgnoreCache
 }
 
-func (s *sharedOp) Cache() CacheManager {
+func (s *sharedOp) Cache() *cacheWithCacheOpts {
 	return &cacheWithCacheOpts{s.st.combinedCacheManager(), s.st}
 }
 
