@@ -162,17 +162,26 @@ func NewController(opt Opt) (*Controller, error) {
 
 func (c *Controller) Close() error {
 	var errs []error
+
+	// Drain forwarded spans before saving the traces in build history.
+	if c.traceForwarder != nil {
+		ctx, cancel := context.WithTimeoutCause(context.Background(), traceShutdownTimeout, errors.WithStack(context.DeadlineExceeded))
+		if err := c.traceForwarder.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+		cancel()
+	}
+
+	// A stalled collector can consume the entire forwarding timeout. Give
+	// pending writes their own deadline before closing the database and workers.
+	ctx, cancel := context.WithTimeoutCause(context.Background(), traceShutdownTimeout, errors.WithStack(context.DeadlineExceeded))
+	if err := c.history.FinalizeAll(ctx); err != nil {
+		errs = append(errs, errors.Wrap(err, "finalizing build history"))
+	}
+	cancel()
+
 	if err := c.opt.HistoryDB.Close(); err != nil {
 		errs = append(errs, err)
-	}
-	if c.traceForwarder != nil {
-		func() {
-			ctx, cancel := context.WithTimeoutCause(context.Background(), traceShutdownTimeout, errors.WithStack(context.DeadlineExceeded))
-			defer cancel()
-			if err := c.traceForwarder.Shutdown(ctx); err != nil {
-				errs = append(errs, err)
-			}
-		}()
 	}
 	if err := c.opt.WorkerController.Close(); err != nil {
 		errs = append(errs, err)

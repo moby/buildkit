@@ -11,8 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/containerd/v2/core/content"
+	"github.com/containerd/containerd/v2/core/content/proxy"
+	controlapi "github.com/moby/buildkit/api/services/control"
 	"github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/client/llb"
+	"github.com/moby/buildkit/identity"
 	"github.com/moby/buildkit/util/testutil/integration"
+	digest "github.com/opencontainers/go-digest"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,7 +27,8 @@ func TestBuildkitdSignalExit(t *testing.T) {
 	buildkitd := requireSignalTestBuildkitd(t)
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
 		t.Run(sig.String(), func(t *testing.T) {
-			testBuildkitdSignalExit(t, t.TempDir(), sig, nil, buildkitd)
+			_, stop := startSignalTestBuildkitd(t, t.TempDir(), nil, buildkitd)
+			stop(sig)
 		})
 	}
 }
@@ -50,7 +58,42 @@ func TestBuildkitdRootlessSignalExit(t *testing.T) {
 	require.NoError(t, os.Chown(dir, int(uid), int(gid)))
 
 	attrs := &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: gid}}
-	testBuildkitdSignalExit(t, dir, syscall.SIGTERM, attrs, "rootlesskit", buildkitd, "--oci-worker-no-process-sandbox")
+	_, stop := startSignalTestBuildkitd(t, dir, attrs, "rootlesskit", buildkitd, "--oci-worker-no-process-sandbox")
+	stop(syscall.SIGTERM)
+}
+
+func TestBuildkitdHistoryTraceOnShutdown(t *testing.T) {
+	buildkitd := requireSignalTestBuildkitd(t)
+	dir := t.TempDir()
+	ctx := t.Context()
+	ref := identity.NewID()
+	def, err := llb.Scratch().File(llb.Mkfile("file", 0o644, nil)).Marshal(ctx)
+	require.NoError(t, err)
+
+	c, stop := startSignalTestBuildkitd(t, dir, nil, buildkitd)
+	_, err = c.Solve(ctx, def, client.SolveOpt{Ref: ref}, nil)
+	require.NoError(t, err)
+	// Stop immediately, without requesting trace finalization from the client.
+	stop(syscall.SIGTERM)
+
+	c, stop = startSignalTestBuildkitd(t, dir, nil, buildkitd)
+	defer stop(syscall.SIGTERM)
+	stream, err := c.ControlClient().ListenBuildHistory(ctx, &controlapi.BuildHistoryRequest{
+		Ref:       ref,
+		EarlyExit: true,
+	})
+	require.NoError(t, err)
+	event, err := stream.Recv()
+	require.NoError(t, err)
+	trace := event.GetRecord().GetTrace()
+	require.NotNil(t, trace)
+	dt, err := content.ReadBlob(ctx, proxy.NewContentStore(c.ContentClient()), ocispecs.Descriptor{
+		Digest: digest.Digest(trace.Digest),
+		Size:   trace.Size,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, dt)
+	require.Equal(t, trace.Digest, digest.FromBytes(dt).String())
 }
 
 func requireSignalTestBuildkitd(t *testing.T) string {
@@ -73,12 +116,12 @@ func requireSignalTestBuildkitd(t *testing.T) string {
 	return buildkitd
 }
 
-func testBuildkitdSignalExit(t *testing.T, dir string, sig syscall.Signal, attrs *syscall.SysProcAttr, command ...string) {
+func startSignalTestBuildkitd(t *testing.T, dir string, attrs *syscall.SysProcAttr, command ...string) (*client.Client, func(syscall.Signal)) {
 	t.Helper()
 	addr := "unix://" + filepath.Join(dir, "buildkitd.sock")
 
 	ctx, cancel := context.WithTimeoutCause(t.Context(), 30*time.Second, errors.New("timed out waiting for buildkitd signal test"))
-	defer cancel()
+	t.Cleanup(cancel)
 
 	cmd := exec.CommandContext(ctx, command[0], command[1:]...) //nolint:gosec // Test commands are buildkitd and rootlesskit.
 	cmd.Args = append(cmd.Args,
@@ -102,8 +145,12 @@ func testBuildkitdSignalExit(t *testing.T, dir string, sig syscall.Signal, attrs
 		coverDir = filepath.Join(filepath.Dir(profile), "helpers")
 	}
 	if coverDir != "" {
-		// The rootless user can write to dir even when coverDir is root-owned.
-		cmd.Env = append(cmd.Env, "GOCOVERDIR="+dir)
+		// Only the rootless daemon needs a writable staging directory.
+		output := coverDir
+		if attrs != nil {
+			output = dir
+		}
+		cmd.Env = append(cmd.Env, "GOCOVERDIR="+output)
 	}
 	cmd.Stdout = t.Output()
 	cmd.Stderr = cmd.Stdout
@@ -118,13 +165,16 @@ func testBuildkitdSignalExit(t *testing.T, dir string, sig syscall.Signal, attrs
 
 	c, err := client.New(ctx, addr)
 	require.NoError(t, err)
-	defer c.Close()
+	t.Cleanup(func() { c.Close() })
 	require.NoError(t, c.Wait(ctx))
-	require.NoError(t, cmd.Process.Signal(sig))
-	require.NoError(t, cmd.Wait())
-	if coverDir != "" {
-		merge := exec.CommandContext(t.Context(), "go", "tool", "covdata", "merge", "-i="+dir, "-o="+coverDir) //nolint:gosec // Paths come from the test harness.
-		out, err := merge.CombinedOutput()
-		require.NoError(t, err, "%s", out)
+	return c, func(sig syscall.Signal) {
+		t.Helper()
+		require.NoError(t, cmd.Process.Signal(sig))
+		require.NoError(t, cmd.Wait())
+		if coverDir != "" && attrs != nil {
+			merge := exec.CommandContext(t.Context(), "go", "tool", "covdata", "merge", "-i="+dir, "-o="+coverDir) //nolint:gosec // Paths come from the test harness.
+			out, err := merge.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+		}
 	}
 }
