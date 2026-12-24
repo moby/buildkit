@@ -1774,6 +1774,9 @@ func (m *readOnlyMounter) Mount() ([]mount.Mount, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// Clone before rewriting options: the snapshotter can hand the same slice
+	// to every caller, and concurrent mounts would race on it.
+	mounts = slices.Clone(mounts)
 	for i, m := range mounts {
 		if overlay.IsOverlayMountType(m) {
 			mounts[i].Options = readonlyOverlay(m.Options)
