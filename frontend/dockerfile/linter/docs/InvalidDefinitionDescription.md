@@ -1,17 +1,19 @@
 ## Output
 
 ```text
-Comment for build stage or argument should follow the format: `# <arg/stage name> <description>`. If this is not intended to be a description comment, add an empty line or comment between the instruction and the comment.
+Comment for build stage or argument should follow the format: `# <arg/stage name> <description>`.
 ```
 
 ## Description
 
 The [`--call=outline`](https://docs.docker.com/reference/cli/docker/buildx/build/#call-outline)
-and [`--call=targets`](https://docs.docker.com/reference/cli/docker/buildx/build/#call-outline)
-flags for the `docker build` command print descriptions for build targets and arguments.
-The descriptions are generated from [Dockerfile comments](https://docs.docker.com/reference/cli/docker/buildx/build/#descriptions)
-that immediately precede the `FROM` or `ARG` instruction
-and that begin with the name of the build stage or argument.
+and [`--call=targets`](https://docs.docker.com/reference/cli/docker/buildx/build/#call-targets)
+flags for the `docker build` command print descriptions for build targets and
+arguments. Descriptions are extracted from
+[Dockerfile comment blocks](https://docs.docker.com/reference/cli/docker/buildx/build/#descriptions)
+that immediately precede a `FROM` or `ARG` instruction, without intervening
+blank lines. The first comment line that begins with the name of the build
+stage or argument followed by a space is used as the description.
 For example:
 
 ```dockerfile
@@ -21,8 +23,9 @@ FROM alpine AS build-cli
 ARG VERSION=1
 ```
 
-In cases where preceding comments are not meant to be descriptions,
-add an empty line or comment between the instruction and the preceding comment.
+Empty comment lines (`#`) separate paragraphs within a comment block.
+Leading and trailing empty comment lines are ignored. Use a blank line
+to separate comments that are not intended to describe the instruction.
 
 ## Examples
 
@@ -36,15 +39,14 @@ FROM scratch AS base
 ARG VERSION=1
 ```
 
-✅ Good: An empty line separating non-descriptive comments.
+✅ Good: A description followed by additional paragraphs and annotations.
 
 ```dockerfile
-# a non-descriptive comment
-
-FROM scratch AS base
-
-# another non-descriptive comment
-
+# VERSION controls the version of the program
+#
+# Keep this version in sync with the release configuration.
+#
+# renovate: datasource=docker depName=example
 ARG VERSION=1
 ```
 
