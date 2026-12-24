@@ -699,6 +699,9 @@ func (c *grpcClient) resolveImageConfigViaSourceMetadata(ctx context.Context, re
 		LogName:        opt.LogName,
 		SourcePolicies: opt.SourcePolicies,
 	}
+	if opt.ImageOpt != nil {
+		req.ResolveMode = opt.ImageOpt.ResolveMode
+	}
 	resp, err := c.client.ResolveSourceMeta(ctx, req)
 	if err != nil {
 		return "", "", nil, err
