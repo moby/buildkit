@@ -60,7 +60,18 @@ func (r *cgroupRecord) Close() {
 }
 
 func (r *cgroupRecord) CloseAsync(next func(context.Context) error) error {
+	r.monitor.mu.Lock()
+	select {
+	case <-r.monitor.closed:
+		r.monitor.mu.Unlock()
+		r.close()
+		return next(context.TODO())
+	default:
+		r.monitor.cleanup.Add(1)
+		r.monitor.mu.Unlock()
+	}
 	go func() {
+		defer r.monitor.cleanup.Done()
 		r.close()
 		next(context.TODO())
 	}()
@@ -178,6 +189,7 @@ type Monitor struct {
 	closed  chan struct{}
 	records map[string]*cgroupRecord
 	proc    procfs.FS
+	cleanup sync.WaitGroup
 }
 
 type NetworkSampler interface {
@@ -189,13 +201,14 @@ type RecordOpt struct {
 }
 
 func (m *Monitor) RecordNamespace(ns string, opt RecordOpt) (resourcestypes.Recorder, error) {
-	isClosed := false
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	select {
 	case <-m.closed:
-		isClosed = true
+		return &nopRecord{}, nil
 	default:
 	}
-	if !isCgroupV2 || isClosed {
+	if !isCgroupV2 {
 		return &nopRecord{}, nil
 	}
 	r := &cgroupRecord{
@@ -204,20 +217,19 @@ func (m *Monitor) RecordNamespace(ns string, opt RecordOpt) (resourcestypes.Reco
 		monitor:    m,
 		netSampler: opt.NetworkSampler,
 	}
-	m.mu.Lock()
 	m.records[ns] = r
-	m.mu.Unlock()
 	return r, nil
 }
 
 func (m *Monitor) Close() error {
-	close(m.closed)
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	close(m.closed)
 
 	for _, r := range m.records {
 		r.close()
 	}
+	m.mu.Unlock()
+	m.cleanup.Wait()
 	return nil
 }
 
