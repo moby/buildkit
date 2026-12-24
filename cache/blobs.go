@@ -300,6 +300,12 @@ func computeBlobChain(ctx context.Context, sr *immutableRef, createIfNeeded bool
 			}
 
 			if comp.Force {
+				// ensureCompression makes synced metadata commits even when the
+				// blob of that compression exists, and concurrent exports
+				// serialize on them.
+				if _, err := sr.getBlobWithCompression(ctx, comp.Type); err == nil {
+					return nil
+				}
 				if err := ensureCompression(ctx, sr, comp, s); err != nil {
 					return errors.Wrapf(err, "failed to ensure compression type of %q", comp.Type)
 				}
