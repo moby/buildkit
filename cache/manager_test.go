@@ -65,9 +65,9 @@ type cmOpt struct {
 	snapshotterName      string
 	snapshotter          snapshots.Snapshotter
 	tmpdir               string
-	// pruneRefChecker is passed to the cache manager to report which records
-	// are shared with external images.
-	pruneRefChecker ExternalRefCheckerFunc
+	// externalRefChecker is passed to the cache manager to report which
+	// records are used outside of BuildKit.
+	externalRefChecker ExternalRefCheckerFunc
 }
 
 type cmOut struct {
@@ -191,7 +191,7 @@ func newCacheManager(ctx context.Context, t testing.TB, opt cmOpt) (co *cmOut, c
 		Differ:               differ,
 		Root:                 tmpdir,
 		MountPoolRoot:        filepath.Join(tmpdir, "cachemounts"),
-		PruneRefChecker:      opt.pruneRefChecker,
+		ExternalRefChecker:   opt.externalRefChecker,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -4022,7 +4022,7 @@ func newSharedTestManager(t testing.TB) (context.Context, Manager, *chainRefChec
 
 	checker := &chainRefChecker{}
 	co, cleanup, err := newCacheManager(ctx, t, cmOpt{
-		pruneRefChecker: func() (ExternalRefChecker, error) {
+		externalRefChecker: func() (ExternalRefChecker, error) {
 			return checker, nil
 		},
 	})
@@ -4123,8 +4123,88 @@ func (c *chainRefChecker) set(chain []digest.Digest) {
 }
 
 // Exists reports if blobs are the layers of the image.
-func (c *chainRefChecker) Exists(_ string, blobs []digest.Digest) bool {
+func (c *chainRefChecker) Exists(_ string, blobs []digest.Digest, _ string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.chain != nil && slices.Equal(c.chain, blobs)
+}
+
+// TestExternalRefCheckerSnapshot checks that a record whose snapshot is used
+// outside of BuildKit is reported as shared together with its parents, and is
+// kept by prune unless prune removes all records.
+func TestExternalRefCheckerSnapshot(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skipf("unsupported GOOS: %s", runtime.GOOS)
+	}
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+
+	checker := &snapshotSetChecker{}
+	co, cleanup, err := newCacheManager(ctx, t, cmOpt{
+		externalRefChecker: func() (ExternalRefChecker, error) {
+			return checker, nil
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	cm := co.manager
+
+	ctx, done, err := leaseutil.WithLease(ctx, co.lm, leaseutil.MakeTemporary)
+	require.NoError(t, err)
+	t.Cleanup(func() { done(context.WithoutCancel(ctx)) })
+
+	commit := func(parent ImmutableRef) ImmutableRef {
+		active, err := cm.New(ctx, parent, nil, CachePolicyRetain)
+		require.NoError(t, err)
+		ref, err := active.Commit(ctx)
+		require.NoError(t, err)
+		return ref
+	}
+	base := commit(nil)
+	child := commit(base)
+	baseID, childID := base.ID(), child.ID()
+
+	// The snapshot of a record is only its own once it is finalized.
+	require.NoError(t, child.Finalize(ctx))
+	snapshotID := child.(*immutableRef).getSnapshotID()
+	require.NoError(t, child.Release(ctx))
+	require.NoError(t, base.Release(ctx))
+
+	requireShared(ctx, t, cm, map[string]bool{baseID: false, childID: false})
+
+	checker.add(snapshotID)
+	requireShared(ctx, t, cm, map[string]bool{baseID: true, childID: true})
+
+	buf := pruneResultBuffer()
+	require.NoError(t, cm.Prune(ctx, buf.C, client.PruneInfo{}))
+	buf.close()
+	require.Empty(t, buf.all)
+
+	buf = pruneResultBuffer()
+	require.NoError(t, cm.Prune(ctx, buf.C, client.PruneInfo{All: true}))
+	buf.close()
+	require.Len(t, buf.all, 2)
+}
+
+// snapshotSetChecker is an ExternalRefChecker that reports the records whose
+// snapshot was added to it.
+type snapshotSetChecker struct {
+	mu        sync.Mutex
+	snapshots map[string]struct{}
+}
+
+func (c *snapshotSetChecker) add(snapshotID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.snapshots == nil {
+		c.snapshots = map[string]struct{}{}
+	}
+	c.snapshots[snapshotID] = struct{}{}
+}
+
+func (c *snapshotSetChecker) Exists(_ string, _ []digest.Digest, snapshotID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.snapshots[snapshotID]
+	return ok
 }

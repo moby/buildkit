@@ -35,7 +35,7 @@ type Checker struct {
 	cache  map[string]bool
 }
 
-func (c *Checker) Exists(key string, blobs []digest.Digest) bool {
+func (c *Checker) Exists(key string, blobs []digest.Digest, _ string) bool {
 	if c.opt.ImageStore == nil {
 		return false
 	}
