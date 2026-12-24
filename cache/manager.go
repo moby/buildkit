@@ -1122,6 +1122,7 @@ func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt
 	}
 
 	totalSize := int64(0)
+	sharedIDs := map[string]bool{}
 	if opt.MaxUsedSpace != 0 || opt.ReservedSpace != 0 || opt.MinFreeSpace != 0 {
 		du, err := cm.DiskUsage(ctx, client.DiskUsageInfo{})
 		if err != nil {
@@ -1129,6 +1130,11 @@ func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt
 		}
 		for _, ui := range du {
 			if ui.Shared {
+				// All can delete shared records, but their sizes don't
+				// count towards totalSize or the space we release.
+				if opt.All {
+					sharedIDs[ui.ID] = true
+				}
 				continue
 			}
 			totalSize += ui.Size
@@ -1147,6 +1153,7 @@ func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt
 		filter:       filter,
 		all:          opt.All,
 		checkShared:  check,
+		sharedIDs:    sharedIDs,
 		keepDuration: opt.KeepDuration,
 		keepBytes:    calculateKeepBytes(totalSize, dstat, opt),
 		totalSize:    totalSize,
@@ -1364,7 +1371,9 @@ func (cm *cacheManager) pruneOnce(ctx context.Context, ch chan client.UsageInfo,
 			c.Size = cr.equalImmutable.getSize() // benefit from DiskUsage calc
 		}
 
-		releasedSize += c.Size
+		if !opt.sharedIDs[c.ID] {
+			releasedSize += c.Size
+		}
 
 		if cr.equalImmutable != nil {
 			if err1 := cr.equalImmutable.remove(ctx, false); err == nil {
@@ -1741,6 +1750,7 @@ type pruneOpt struct {
 	filter       filters.Filter
 	all          bool
 	checkShared  ExternalRefChecker
+	sharedIDs    map[string]bool
 	keepDuration time.Duration
 
 	keepBytes int64

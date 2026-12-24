@@ -3899,6 +3899,39 @@ func isReadOnly(mnt mount.Mount) bool {
 	return false
 }
 
+func TestPruneAllSharedSize(t *testing.T) {
+	t.Parallel()
+	ctx, cm, checker := newSharedTestManager(t)
+
+	layer := func(name string) (string, ocispecs.Descriptor) {
+		t.Helper()
+		blob, desc, err := mapToBlob(map[string]string{name: name}, false)
+		require.NoError(t, err)
+		require.NoError(t, content.WriteBlob(ctx, cm.(*cacheManager).ContentStore, name, bytes.NewReader(blob), desc))
+		ref, err := cm.GetByBlob(ctx, desc, nil)
+		require.NoError(t, err)
+		require.NoError(t, ref.Release(ctx))
+		return ref.ID(), desc
+	}
+
+	// All prunes the older shared record first. Its size was excluded from
+	// the initial usage, so removing it cannot bring us under the cap.
+	sharedID, shared := layer("shared")
+	checker.set([]digest.Digest{shared.Digest})
+	privateID, private := layer("private")
+	newestID, newest := layer("newest")
+	requireShared(ctx, t, cm, map[string]bool{sharedID: true, privateID: false, newestID: false})
+
+	require.NoError(t, cm.Prune(ctx, nil, client.PruneInfo{
+		All:          true,
+		MaxUsedSpace: private.Size + newest.Size - 1,
+	}))
+	du, err := cm.DiskUsage(ctx, client.DiskUsageInfo{})
+	require.NoError(t, err)
+	require.Len(t, du, 1)
+	require.Equal(t, newestID, du[0].ID)
+}
+
 // TestDiskUsageSharedAfterExport checks that a record whose layer digest chain
 // was computed before it had a blob is still reported as shared once it is
 // exported to an image. Disk usage and GC compute the chains of all records,
