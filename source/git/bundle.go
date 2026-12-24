@@ -134,11 +134,7 @@ func (gs *gitSourceHandler) stageBundle(ctx context.Context, g session.Group) (_
 		return "", nil, errors.Wrap(err, "failed to create temp bare repo dir")
 	}
 	tmpGit := gitCLI(gitutil.WithGitAdvice(gs.src.Advice), gitutil.WithGitDebugCommands(gs.src.DebugCommands), gitutil.WithGitDir(tmpRepoDir))
-	initArgs := []string{"-c", "init.defaultBranch=master", "init", "--bare"}
-	if sha256 {
-		initArgs = append(initArgs, "--object-format=sha256")
-	}
-	if _, err := tmpGit.Run(ctx, initArgs...); err != nil {
+	if err := initRepo(ctx, tmpGit, sha256, "--bare"); err != nil {
 		return "", nil, errors.Wrap(err, "failed to init temp bare repo")
 	}
 
@@ -385,11 +381,7 @@ func (gs *gitSourceHandler) checkoutAsBundle(ctx context.Context, repo *gitRepo,
 		return nil, errors.Wrap(err, "failed to create temp bare repo dir for bundle creation")
 	}
 	tmpGit := repo.New(gitutil.WithGitDir(tmpRepoDir))
-	initArgs := []string{"-c", "init.defaultBranch=master", "init", "--bare"}
-	if gs.sha256 {
-		initArgs = append(initArgs, "--object-format=sha256")
-	}
-	if _, err := tmpGit.Run(ctx, initArgs...); err != nil {
+	if err := initRepo(ctx, tmpGit, gs.sha256, "--bare"); err != nil {
 		return nil, errors.Wrap(err, "failed to init temp bare repo for bundle creation")
 	}
 

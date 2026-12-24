@@ -174,6 +174,23 @@ func (gs *Source) Identifier(scheme, ref string, attrs map[string]string, platfo
 	return id, nil
 }
 
+func initRepo(ctx context.Context, git *gitutil.GitCLI, sha256 bool, opts ...string) error {
+	// Set the branch to suppress Git's default branch hints. Use config for
+	// SHA-1 so Git versions predating --object-format ignore the setting
+	// and versions defaulting to SHA-256 still match SHA-1 remotes.
+	args := []string{
+		"-c", "init.defaultBranch=master",
+		"-c", "init.defaultObjectFormat=sha1",
+		"init",
+	}
+	args = append(args, opts...)
+	if sha256 {
+		args = append(args, "--object-format=sha256")
+	}
+	_, err := git.Run(ctx, args...)
+	return err
+}
+
 // needs to be called with repo lock
 func (gs *Source) mountRemote(ctx context.Context, remote string, authArgs []string, gitAdvice bool, debugCommands bool, sha256 bool, reset bool, g session.Group) (target string, release func() error, retErr error) {
 	sis, err := searchGitRemote(ctx, gs.cache, remote)
@@ -245,15 +262,7 @@ func (gs *Source) mountRemote(ctx context.Context, remote string, authArgs []str
 	)
 
 	if initializeRepo {
-		// Explicitly set the Git config 'init.defaultBranch' to the
-		// implied default to suppress "hint:" output about not having a
-		// default initial branch name set which otherwise spams unit
-		// test logs.
-		args := []string{"-c", "init.defaultBranch=master", "init", "--bare"}
-		if sha256 {
-			args = append(args, "--object-format=sha256")
-		}
-		if _, err := git.Run(ctx, args...); err != nil {
+		if err := initRepo(ctx, git, sha256, "--bare"); err != nil {
 			return "", nil, errors.Wrapf(err, "failed to init repo at %s", dir)
 		}
 
@@ -1287,12 +1296,7 @@ func (gs *gitSourceHandler) checkout(ctx context.Context, repo *gitRepo, g sessi
 			return nil, err
 		}
 		checkoutGit := git.New(gitutil.WithWorkTree(checkoutDir), gitutil.WithGitDir(checkoutDirGit))
-		args := []string{"-c", "init.defaultBranch=master", "init"}
-		if gs.sha256 {
-			args = append(args, "--object-format=sha256")
-		}
-		_, err = checkoutGit.Run(ctx, args...)
-		if err != nil {
+		if err := initRepo(ctx, checkoutGit, gs.sha256); err != nil {
 			return nil, err
 		}
 		// Defense-in-depth: clone using the file protocol to disable local-clone
