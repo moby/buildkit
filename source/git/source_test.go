@@ -66,6 +66,53 @@ func TestRepeatedFetchKeepGitDirSHA256(t *testing.T) {
 	testRepeatedFetch(t, true, "sha256")
 }
 
+func TestGitDefaultObjectFormat(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+
+	// Simulate Git 3.0's default without overriding the format selected by BuildKit.
+	gitPath, err := exec.LookPath("git")
+	require.NoError(t, err)
+	binDir := t.TempDir()
+	wrapper := fmt.Sprintf("#!/bin/sh\nexec '%s' -c init.defaultObjectFormat=sha256 \"$@\"\n", gitPath)
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0700)) //nolint:gosec // the wrapper must be executable
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			ctx := logProgressStreams(t.Context(), t)
+			gs := setupGitSource(t, t.TempDir())
+			dir := t.TempDir()
+			runShell(t, dir,
+				"git init -b master --object-format="+format,
+				"git -c user.name=test -c user.email=test@example.com commit --allow-empty -m initial",
+			)
+			remote := serveGitRepo(t, dir)
+			out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output()
+			require.NoError(t, err)
+			commit := strings.TrimSpace(string(out))
+
+			for _, bundle := range []bool{false, true} {
+				t.Run(fmt.Sprintf("bundle=%t", bundle), func(t *testing.T) {
+					id := &GitIdentifier{
+						Remote:         remote,
+						Ref:            "master",
+						Checksum:       commit,
+						KeepGitDir:     !bundle,
+						CheckoutBundle: bundle,
+					}
+					g, err := gs.Resolve(ctx, id, nil, nil)
+					require.NoError(t, err)
+					ref, err := g.Snapshot(ctx, nil)
+					require.NoError(t, err)
+					defer ref.Release(t.Context())
+				})
+			}
+		})
+	}
+}
+
 func TestFetchAfterSubmoduleRemovalSHA1(t *testing.T) {
 	testFetchAfterSubmoduleRemoval(t, "sha1")
 }
@@ -2457,7 +2504,7 @@ func testMultipleRepos(t *testing.T, keepGitDir bool, format string) {
 	repodir2 := t.TempDir()
 
 	runShell(t, repodir2,
-		"git -c init.defaultBranch=master init",
+		"git -c init.defaultBranch=master init --object-format=sha1",
 		"git config --local user.email test",
 		"git config --local user.name test",
 		"echo xyz > xyz",
@@ -2972,7 +3019,7 @@ func testSubdir(t *testing.T, keepGitDir bool) {
 	repodir := t.TempDir()
 
 	runShell(t, repodir,
-		"git -c init.defaultBranch=master init",
+		"git -c init.defaultBranch=master init --object-format=sha1",
 		"git config --local user.email test",
 		"git config --local user.name test",
 		"echo foo > abc",
@@ -3578,15 +3625,12 @@ func TestDetectBundleSHA256(t *testing.T) {
 			stagedRepoDir := filepath.Join(t.TempDir(), "repo.git")
 			require.NoError(t, os.MkdirAll(stagedRepoDir, 0700))
 
-			initArgs := "git -c init.defaultBranch=master init --bare"
-			if sha256 {
-				initArgs += " --object-format=sha256"
-			}
-			runShell(t, stagedRepoDir,
-				initArgs,
-				"git fetch "+bundlePath+" +refs/*:refs/*",
-				"git cat-file -e refs/heads/master^{commit}",
-			)
+			git := gitCLI(gitutil.WithGitDir(stagedRepoDir), gitutil.WithArgs("-c", "init.defaultObjectFormat=sha256"))
+			require.NoError(t, initRepo(ctx, git, sha256, "--bare"))
+			_, err = git.Run(ctx, "fetch", bundlePath, "+refs/*:refs/*")
+			require.NoError(t, err)
+			_, err = git.Run(ctx, "cat-file", "-e", "refs/heads/master^{commit}")
+			require.NoError(t, err)
 		})
 	}
 }
