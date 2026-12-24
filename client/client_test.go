@@ -37,6 +37,7 @@ var allTests = []func(t *testing.T, sb integration.Sandbox){
 	testMultipleCacheExports,
 	testMultipleRecordsWithSameLayersCacheImportExport,
 	testRemoteCacheSharedMergeBranches,
+	testS3CacheExportMergeOfLazyRefs,
 	testMultipleRegistryCacheImportExport,
 	testRegistryCacheImportSessionRebind,
 	testRegistryEmptyCacheExport,
