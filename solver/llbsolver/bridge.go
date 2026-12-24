@@ -1,12 +1,17 @@
 package llbsolver
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/containerd/platforms"
+	"github.com/distribution/reference"
 	"github.com/gohugoio/hashstructure"
 	"github.com/moby/buildkit/cache/remotecache"
 	"github.com/moby/buildkit/client"
@@ -25,10 +30,13 @@ import (
 	"github.com/moby/buildkit/util/entitlements"
 	"github.com/moby/buildkit/util/network"
 	"github.com/moby/buildkit/util/progress"
+	"github.com/moby/buildkit/util/progress/logs"
 	"github.com/moby/buildkit/worker"
 	digest "github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/pkg/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type llbBridge struct {
@@ -46,6 +54,65 @@ type llbBridge struct {
 	executorOnce sync.Once
 	executorErr  error
 	executor     executor.Executor
+
+	logMu    sync.Mutex
+	logSteps int
+	logBytes int
+}
+
+// Each Log call creates a vertex with its own step log limits. All frontends
+// in a solve share a budget of 256 steps and 1 MiB, including step names.
+const (
+	maxFrontendLogSteps = 256
+	maxFrontendLogBytes = 1 << 20
+)
+
+// LogStep requires a non-blank, printable UTF-8 name of at most 1 KiB.
+// Data may contain up to 128 KiB of printable UTF-8 text, tabs and line feeds.
+func (b *provenanceBridge) LogStep(ctx context.Context, source reference.Named, name string, data []byte) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if len(name) > 1024 || len(data) > 128<<10 {
+		return status.Error(codes.ResourceExhausted, "frontend log entry too large")
+	}
+	if strings.TrimSpace(name) == "" || !utf8.ValidString(name) || strings.IndexFunc(name, func(r rune) bool {
+		return !unicode.IsPrint(r)
+	}) >= 0 {
+		return status.Error(codes.InvalidArgument, "invalid frontend log name")
+	}
+	if !utf8.Valid(data) || bytes.IndexFunc(data, func(r rune) bool {
+		return r != '\n' && r != '\t' && !unicode.IsPrint(r)
+	}) >= 0 {
+		return status.Error(codes.InvalidArgument, "invalid frontend log data")
+	}
+
+	// Attribute the step to the current invocation, even for nested solves.
+	// A gateway source can be a named context rather than a frontend image.
+	origin := "client"
+	if source != nil {
+		origin = reference.FamiliarString(source)
+	} else if b.req != nil {
+		origin = b.req.Frontend
+	}
+	name = "[frontend " + origin + "] " + name
+	size := len(name) + len(data)
+	b.logMu.Lock()
+	if b.logSteps >= maxFrontendLogSteps || b.logBytes+size > maxFrontendLogBytes {
+		b.logMu.Unlock()
+		return status.Error(codes.ResourceExhausted, "frontend log limit exceeded")
+	}
+	b.logSteps++
+	b.logBytes += size
+	b.logMu.Unlock()
+
+	return inBuilderContext(ctx, b.builder, name, identity.NewID(), func(ctx context.Context, _ solver.JobContext) error {
+		stdout, stderr, _ := logs.NewLogStreams(ctx, false)
+		defer stdout.Close()
+		defer stderr.Close()
+		_, err := stdout.Write(data)
+		return err
+	})
 }
 
 func (b *llbBridge) Warn(ctx context.Context, dgst digest.Digest, msg string, opts frontend.WarnOpts) error {

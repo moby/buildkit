@@ -133,3 +133,9 @@ func TestMessageForwarderSerializesSends(t *testing.T) {
 		t.Fatal(context.Cause(ctx))
 	}
 }
+
+func TestLogUnsupported(t *testing.T) {
+	// No transport is needed when the daemon predates the Log RPC.
+	c := &grpcClient{caps: pb.Caps.CapSet(defaultCaps())}
+	require.NoError(t, c.Log(t.Context(), "frontend", []byte("hello\n")))
+}
