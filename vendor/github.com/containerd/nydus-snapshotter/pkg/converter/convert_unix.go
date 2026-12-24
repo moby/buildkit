@@ -680,8 +680,19 @@ func Merge(ctx context.Context, layers []Layer, dest io.Writer, opt MergeOption)
 			}
 		}()
 
+		// A manifest may list one layer digest twice (two byte-identical build steps). Its blob.meta
+		// entry is named by digest, so assemble it once, apart from the raw file it is built from.
+		assembledDigests := make(map[string]struct{}, len(layers))
+		assembledDir := filepath.Join(workDir, "assembled-blob-meta")
+		if err := os.MkdirAll(assembledDir, 0755); err != nil {
+			return nil, errors.Wrap(err, "create assembled blob meta directory")
+		}
 		for idx := range layers {
 			digestHex := layers[idx].Digest.Hex()
+			if _, ok := assembledDigests[digestHex]; ok {
+				continue
+			}
+			assembledDigests[digestHex] = struct{}{}
 			blobMetaPath := getLayerPath(idx, ".blob.meta")
 			blobMetaHeaderPath := getLayerPath(idx, ".blob.meta.header")
 
@@ -704,7 +715,7 @@ func Merge(ctx context.Context, layers []Layer, dest io.Writer, opt MergeOption)
 			}
 
 			assembledFileName := fmt.Sprintf("%s.blob.meta", digestHex)
-			assembledFilePath := filepath.Join(workDir, assembledFileName)
+			assembledFilePath := filepath.Join(assembledDir, assembledFileName)
 
 			writeMetaFile := func() error {
 				f, err := os.Create(assembledFilePath)
@@ -815,23 +826,57 @@ func Unpack(ctx context.Context, ra content.ReaderAt, dest io.Writer, opt Unpack
 		unpackOpt.BackendConfigPath = backendConfigPath
 	}
 
-	unpackErrChan := make(chan error)
+	unpackCtx, cancelUnpack := context.WithCancel(ctx)
+	defer cancelUnpack()
+
+	unpackErrChan := make(chan error, 1)
 	go func() {
-		defer close(unpackErrChan)
-		err := tool.Unpack(unpackOpt)
+		err := tool.UnpackWithContext(unpackCtx, unpackOpt)
+		// Publish the builder result before closing the FIFO so a reader woken
+		// by the close can distinguish builder failure from destination failure.
+		unpackErrChan <- err
 		if err != nil {
-			blobFifo.Close()
-			unpackErrChan <- err
+			_ = blobFifo.Close()
 		}
 	}()
 
 	buffer := bufPool.Get().(*[]byte)
 	defer bufPool.Put(buffer)
-	if _, err := io.CopyBuffer(dest, blobFifo, *buffer); err != nil {
-		if unpackErr := <-unpackErrChan; unpackErr != nil {
+	_, copyErr := io.CopyBuffer(dest, blobFifo, *buffer)
+	if copyErr != nil {
+		// Check whether the builder already failed before canceling it.
+		var unpackErr error
+		select {
+		case unpackErr = <-unpackErrChan:
+		default:
+			cancelUnpack()
+			_ = blobFifo.Close()
+			<-unpackErrChan
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errors.Wrap(copyErr, "copy oci tar")
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if unpackErr != nil {
 			return errors.Wrap(unpackErr, "unpack")
 		}
-		return errors.Wrap(err, "copy oci tar")
+		return errors.Wrap(copyErr, "copy oci tar")
+	}
+
+	// Always wait for the builder to exit and check its status, even after a
+	// clean FIFO EOF, so a non-zero exit is never hidden and the child is reaped
+	// before workDir cleanup runs.
+	if unpackErr := <-unpackErrChan; unpackErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.Wrap(unpackErr, "unpack")
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	return nil
@@ -1293,13 +1338,23 @@ func MergeLayers(ctx context.Context, cs content.Store, descs []ocispec.Descript
 	}
 
 	for idx, blobDigest := range blobDigests {
-		blobInfo, err := cs.Info(ctx, blobDigest)
-		if err != nil {
-			return nil, nil, errors.Wrap(err, "get info from content store")
+		var blobSize int64
+		var err error
+		if opt.Backend != nil {
+			blobSize, err = opt.Backend.Size(blobDigest)
+			if err != nil {
+				return nil, nil, errors.Wrap(err, "get blob size from backend")
+			}
+		} else {
+			blobInfo, err := cs.Info(ctx, blobDigest)
+			if err != nil {
+				return nil, nil, errors.Wrap(err, "get info from content store")
+			}
+			blobSize = blobInfo.Size
 		}
 		blobDesc := ocispec.Descriptor{
 			Digest:    blobDigest,
-			Size:      blobInfo.Size,
+			Size:      blobSize,
 			MediaType: MediaTypeNydusBlob,
 			Annotations: map[string]string{
 				LayerAnnotationUncompressed: blobDigest.String(),
