@@ -3,8 +3,10 @@ package solver
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/identity"
@@ -142,7 +144,7 @@ func TestCacheErrNotFound(t *testing.T) {
 
 	key := res.CacheKeys()[0]
 	internal := cm.(*cacheManager)
-	store := internal.backend.(*inMemoryStore)
+	store := internal.storage.(*kvCacheStorage).backend.(*inMemoryStore)
 	exporter := key.Exporter.(*mergedExporter).exporters[0].(*exporter)
 	record := exporter.record
 
@@ -457,4 +459,62 @@ func (t *testExporterTarget) Add(dgst digest.Digest, links [][]CacheLink, result
 
 type testExporterRecord struct {
 	CacheExporterRecordBase
+}
+
+type parentResultStorage struct {
+	CacheResultStorage
+	byKey map[string]Result
+}
+
+func (s *parentResultStorage) LoadWithParents(context.Context, CacheResult) (map[string]Result, error) {
+	return maps.Clone(s.byKey), nil // callers delete from the map
+}
+
+func TestImportLoadWithParentsPromotesParents(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+
+	rs := &parentResultStorage{CacheResultStorage: NewInMemoryResultStorage()}
+	remote := NewKeyValueCacheManager(ctx, "remote", NewInMemoryCacheStorage(), rs)
+	expA, err := remote.Save(NewCacheKey(dgst("a"), "", 0), testResult("resA"), now)
+	require.NoError(t, err)
+	_, err = remote.Save(testCacheKey(dgst("b"), 0, *expA), testResult("resB"), now)
+	require.NoError(t, err)
+
+	main := NewKeyValueCacheManager(ctx, "main", NewInMemoryCacheStorage(), NewInMemoryResultStorage())
+	combined := NewCombinedCacheManager([]CacheManager{main, remote}, main)
+
+	qa, err := combined.Query(nil, 0, dgst("a"), 0)
+	require.NoError(t, err)
+	require.Len(t, qa, 1)
+	qb, err := combined.Query(depKeys(expKey(qa[0])), 0, dgst("b"), 0)
+	require.NoError(t, err)
+	require.Len(t, qb, 1)
+
+	// same as edge.recalcCurrentState
+	merged := qb[0].clone()
+	merged.deps = [][]CacheKeyWithSelector{depKeys(expKey(qa[0]))}
+	recs, err := combined.Records(ctx, merged)
+	require.NoError(t, err)
+	require.Len(t, recs, 1)
+
+	rs.byKey = map[string]Result{qa[0].ID: testResult("resA"), qb[0].ID: testResult("resB")}
+	_, err = combined.Load(ctx, recs[0])
+	require.NoError(t, err)
+
+	// parent result promoted to main
+	qa2, err := main.Query(nil, 0, dgst("a"), 0)
+	require.NoError(t, err)
+	require.Len(t, qa2, 1)
+	precs, err := main.Records(ctx, qa2[0])
+	require.NoError(t, err)
+	require.Len(t, precs, 1, "parent result not promoted")
+	pres, err := main.Load(ctx, precs[0])
+	require.NoError(t, err)
+	require.Equal(t, "resA", pres.Sys().(*dummyResult).value)
+
+	// child linked to parent in main
+	qb2, err := main.Query(depKeys(expKey(qa2[0])), 0, dgst("b"), 0)
+	require.NoError(t, err)
+	require.Len(t, qb2, 1, "child not linked to parent")
 }
