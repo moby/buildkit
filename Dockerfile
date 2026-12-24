@@ -20,9 +20,9 @@ ARG CNI_VERSION=v1.10.0
 
 ### Test and debug tooling
 # renovate: datasource=github-tags depName=containerd/containerd
-ARG CONTAINERD_VERSION=v2.4.3
+ARG CONTAINERD_VERSION=v2.4.4
 # renovate: datasource=github-tags depName=containerd/containerd versioning=regex:^v(?<major>2)\.(?<minor>3)\.(?<patch>\d+)$
-ARG CONTAINERD_ALT_VERSION_23=v2.3.8
+ARG CONTAINERD_ALT_VERSION_23=v2.3.9
 # renovate: datasource=github-tags depName=distribution/distribution
 ARG REGISTRY_VERSION=v2.8.3
 # renovate: datasource=github-tags depName=containerd/stargz-snapshotter
