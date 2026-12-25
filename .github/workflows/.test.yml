@@ -97,6 +97,9 @@ jobs:
           set: |
             *.cache-from=type=gha,scope=${{ inputs.cache_scope }}
             *.cache-to=type=gha,scope=${{ inputs.cache_scope }},repository=${{ github.repository }},ghtoken=${{ github.token }}
+        env: # keep build args identical to untagged run jobs so they can reuse this cache
+          BUILDKITD_TAGS: ""
+          GOBUILDFLAGS: "-cover"
 
   run:
     runs-on: ubuntu-26.04
