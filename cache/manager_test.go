@@ -984,13 +984,31 @@ func (s failingCommitSnapshotter) Commit(context.Context, string, string, ...sna
 	return s.err
 }
 
+func newParentReleaseTestManager(t *testing.T) (context.Context, *cmOut) {
+	t.Helper()
+
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+	tmpdir := t.TempDir()
+	snapshotter, err := native.NewSnapshotter(filepath.Join(tmpdir, "snapshots"))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, snapshotter.Close())
+	})
+
+	co, cleanup, err := newCacheManager(ctx, t, cmOpt{
+		tmpdir:          tmpdir,
+		snapshotter:     snapshotter,
+		snapshotterName: "native",
+	})
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	return ctx, co
+}
+
 func TestNewReleasesParentOnFinalizeError(t *testing.T) {
 	t.Parallel()
 
-	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
-	co, cleanup, err := newCacheManager(ctx, t, cmOpt{})
-	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	ctx, co := newParentReleaseTestManager(t)
 	cm := co.manager.(*cacheManager)
 
 	active, err := cm.New(ctx, nil, nil, CachePolicyRetain)
@@ -1023,10 +1041,7 @@ func TestNewReleasesParentOnFinalizeError(t *testing.T) {
 func TestNewReleasesParentOnExtractError(t *testing.T) {
 	t.Parallel()
 
-	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
-	co, cleanup, err := newCacheManager(ctx, t, cmOpt{})
-	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	ctx, co := newParentReleaseTestManager(t)
 	cm := co.manager.(*cacheManager)
 
 	b, desc, err := mapToBlob(map[string]string{"foo": "bar"}, true)
