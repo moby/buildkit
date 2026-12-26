@@ -26,7 +26,7 @@ env:
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_IMAGE: "moby/buildkit:latest"
   # renovate: datasource=github-releases depName=lima-vm/lima
-  LIMA_VERSION: "v2.3.1"
+  LIMA_VERSION: "v2.3.2"
   DESTDIR: "./bin"
 
 jobs:
