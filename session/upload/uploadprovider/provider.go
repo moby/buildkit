@@ -23,7 +23,9 @@ type Uploader struct {
 
 func (hp *Uploader) Add(r io.ReadCloser) string {
 	id := identity.NewID()
+	hp.mu.Lock()
 	hp.m[id] = r
+	hp.mu.Unlock()
 	return "http://buildkit-session/" + id
 }
 
