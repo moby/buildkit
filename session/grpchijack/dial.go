@@ -1,6 +1,7 @@
 package grpchijack
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -108,24 +109,25 @@ func (c *conn) Close() (err error) {
 		}
 
 		c.readMu.Lock()
+		defer c.readMu.Unlock()
+
+		// A partial Read leaves lastBuf pointing into the buffer RecvMsg reuses.
+		c.lastBuf = bytes.Clone(c.lastBuf)
 		for {
 			m := new(controlapi.BytesMessage)
 			m.Data = c.buf
 			err = c.stream.RecvMsg(m)
 			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					c.readMu.Unlock()
-					return
+				if errors.Is(err, io.EOF) {
+					err = nil
 				}
-				err = nil
-				break
+				return
 			}
 			c.buf = m.Data[:cap(m.Data)]
-			c.lastBuf = append(c.lastBuf, c.buf...)
+			c.lastBuf = append(c.lastBuf, m.Data...)
 		}
-		c.readMu.Unlock()
 	})
-	return nil
+	return err
 }
 
 func (c *conn) LocalAddr() net.Addr {
