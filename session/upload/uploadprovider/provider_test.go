@@ -14,13 +14,11 @@ func TestUploaderAddConcurrent(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range perWorker {
 				u.Add(io.NopCloser(strings.NewReader("x")))
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
