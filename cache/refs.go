@@ -355,7 +355,10 @@ func (cr *cacheRecord) size(ctx context.Context) (int64, error) {
 		}
 		cr.mu.Unlock()
 		var usage snapshots.Usage
-		if !cr.getBlobOnly() {
+		// blobOnly records normally count the compressed blob only. Moby can
+		// register an already unpacked layer with an empty digest, so there is
+		// no blob and the snapshot usage has to be counted.
+		if !cr.getBlobOnly() || cr.getBlob() == "" {
 			var err error
 			usage, err = cr.cm.Snapshotter.Usage(ctx, driverID)
 			if err != nil {

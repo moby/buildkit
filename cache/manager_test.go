@@ -1162,6 +1162,69 @@ func TestMissingMaterializedLowerDiffExtract(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestSizeCountsMobyLayerWithoutBlob(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+
+	t.Parallel()
+	ctx := namespaces.WithNamespace(t.Context(), "buildkit-test")
+
+	tmpdir := t.TempDir()
+
+	snapshotter, err := native.NewSnapshotter(filepath.Join(tmpdir, "snapshots"))
+	require.NoError(t, err)
+
+	co, cleanup, err := newCacheManager(ctx, t, cmOpt{
+		snapshotter:     snapshotter,
+		snapshotterName: "native",
+	})
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+
+	cm := co.manager
+	cmm := cm.(*cacheManager)
+
+	b, desc, err := mapToBlob(map[string]string{"foo": "bar"}, true)
+	require.NoError(t, err)
+	require.NoError(t, content.WriteBlob(ctx, co.cs, "ref1", bytes.NewBuffer(b), desc))
+
+	// Dockerd registers an already unpacked layer with an empty digest.
+	ref, err := cm.GetByBlob(ctx, ocispecs.Descriptor{
+		MediaType: desc.MediaType,
+		Annotations: map[string]string{
+			labels.LabelUncompressed: desc.Annotations[labels.LabelUncompressed],
+		},
+	}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, ref.Release(context.WithoutCancel(ctx)))
+	})
+
+	ir := ref.(*immutableRef)
+	require.True(t, ir.getBlobOnly())
+	require.Equal(t, digest.Digest(""), ir.getBlob())
+
+	key := "moby-unpacked"
+	require.NoError(t, cmm.Snapshotter.Prepare(ctx, key, ""))
+	mountable, err := cmm.Snapshotter.Mounts(ctx, key)
+	require.NoError(t, err)
+	mounts, unmount, err := mountable.Mount()
+	require.NoError(t, err)
+	_, err = cmm.Applier.Apply(ctx, desc, mounts)
+	require.NoError(t, err)
+	require.NoError(t, unmount())
+	require.NoError(t, cmm.Snapshotter.Commit(ctx, ir.getSnapshotID(), key))
+
+	usage, err := cmm.Snapshotter.Usage(ctx, ir.getSnapshotID())
+	require.NoError(t, err)
+	require.Greater(t, usage.Size, int64(0))
+
+	size, err := ir.size(ctx)
+	require.NoError(t, err)
+	require.Equal(t, usage.Size, size)
+}
+
 func TestExtractOnMutable(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
