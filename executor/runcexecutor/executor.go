@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -38,6 +37,7 @@ import (
 	"github.com/moby/sys/user"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/pkg/errors"
+	"github.com/prometheus/procfs"
 )
 
 const runcStartTimeout = 15 * time.Second
@@ -405,6 +405,13 @@ func (w *runcExecutor) Run(ctx context.Context, id string, root executor.Mount, 
 	doReleaseNetwork = false
 
 	err = exitError(ctx, cgroupPath, err, process.Meta.ValidExitCodes)
+	if err == nil && w.processMode == oci.NoProcessSandbox && context.Cause(ctx) != nil {
+		// without a PID namespace the process can have exited before a cancel
+		// killed its subprocesses, that is no success. The cause itself can be
+		// the error of another process in the container
+		err = errors.WithStack(context.Canceled)
+	}
+
 	if err != nil {
 		if rec != nil {
 			rec.Close()
@@ -565,15 +572,21 @@ func (s *forwardIO) Stderr() io.ReadCloser {
 
 // newRunProcKiller returns an abstraction for sending SIGKILL to the
 // process inside the container initiated from `runc run`.
-func newRunProcKiller(runC *runc.Runc, id string) procKiller {
-	return procKiller{runC: runC, id: id}
+func newRunProcKiller(runC *runc.Runc, id, bundle string, processMode oci.ProcessMode) procKiller {
+	killer := procKiller{runC: runC, id: id}
+	if processMode == oci.NoProcessSandbox {
+		// without a PID namespace the subprocesses do not end with the process
+		killer.pidfile = filepath.Join(bundle, "pidfile")
+	}
+
+	return killer
 }
 
 // newExecProcKiller returns an abstraction for sending SIGKILL to the
 // process inside the container initiated from `runc exec`.
 func newExecProcKiller(runC *runc.Runc, id string) (procKiller, error) {
-	// for `runc exec` we need to create a pidfile and read it later to kill
-	// the process
+	// for `runc exec` we need to create a pidfile to see later if it has
+	// started the process
 	tdir, err := os.MkdirTemp("", "runc")
 	if err != nil {
 		return procKiller{}, errors.Wrap(err, "failed to create directory for runc pidfile")
@@ -586,6 +599,7 @@ func newExecProcKiller(runC *runc.Runc, id string) (procKiller, error) {
 		cleanup: func() {
 			os.RemoveAll(tdir)
 		},
+		exec: true,
 	}, nil
 }
 
@@ -594,6 +608,7 @@ type procKiller struct {
 	id      string
 	pidfile string
 	cleanup func()
+	exec    bool
 }
 
 // Cleanup will delete any tmp files created for the pidfile allocation
@@ -604,11 +619,10 @@ func (k procKiller) Cleanup() {
 	}
 }
 
-// Kill will send SIGKILL to the process running inside the container.
-// If the process was created by `runc run` then we will use `runc kill`,
-// otherwise for `runc exec` we will read the pid from a pidfile and then
-// send the signal directly that process.
-func (k procKiller) Kill(ctx context.Context) (err error) {
+// Kill will send SIGKILL to the process running inside the container and to
+// all its subprocesses, as runc does not exit while one of them holds the
+// output open. On an error the caller has to kill runcProcess
+func (k procKiller) Kill(ctx context.Context, runcProcess *os.Process) (err error) {
 	bklog.G(ctx).Debugf("sending sigkill to process in container %s", k.id)
 	defer func() {
 		if err != nil {
@@ -623,41 +637,130 @@ func (k procKiller) Kill(ctx context.Context) (err error) {
 	defer func() { cancel(errors.WithStack(context.Canceled)) }()
 
 	if k.pidfile == "" {
-		// for `runc run` process we use `runc kill` to terminate the process
+		// with a PID namespace `runc kill` is enough for a `runc run` process,
+		// all others end with it
 		return k.runC.Kill(ctx, k.id, int(syscall.SIGKILL), nil)
 	}
 
-	// `runc exec` will write the pidfile a few milliseconds after we
-	// get the runc pid via the startedCh, so we might need to retry until
-	// it appears in the edge case where we want to kill a process
-	// immediately after it was created.
-	var pidData []byte
-	for {
-		pidData, err = os.ReadFile(k.pidfile)
+	// runc will write the pidfile shortly after we get the runc pid via the
+	// startedCh, so we might need to wait until it appears in the edge case
+	// where we want to kill a process immediately after it was created. A kill
+	// before that would hit helpers of runc: it could still start the process,
+	// or leave a zombie in the container, which then never exits
+	for !k.started() && runcProcess.Signal(syscall.Signal(0)) == nil && context.Cause(ctx) == nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	started := k.started()
+
+	if !k.exec {
+		// with runc and a cgroup this ends all processes at once, otherwise only
+		// the first
+		runcProcess.Signal(syscall.SIGSTOP)
+		k.runC.Kill(ctx, k.id, int(syscall.SIGKILL), nil)
+	}
+
+	killed, err := killProcessTree(runcProcess)
+	if err != nil {
+		return err
+	}
+
+	if !started {
+		return errors.New("context cancelled before runc wrote pidfile")
+	}
+
+	if len(killed) == 0 && k.exec {
+		// a process that is not below `runc exec` can still hold the output open
+		return errors.New("process has already exited")
+	}
+
+	return nil
+}
+
+// started returns if runc has started the process, it writes the pidfile right
+// after that
+func (k procKiller) started() bool {
+	_, err := os.Stat(k.pidfile)
+	return err == nil
+}
+
+// killProcessTree sends SIGKILL to all processes below runcProcess and returns
+// their state from before that. A scan can miss what is forked in the meantime,
+// so scan again until it finds nothing new: a process that got SIGKILL can not
+// fork anymore
+func killProcessTree(runcProcess *os.Process) (killed []procfs.ProcStat, err error) {
+	// `runc run` is a subreaper: processes that lose their parent stay below
+	// it, but only until it exits. So stop it until all of them are killed
+	runcProcess.Signal(syscall.SIGSTOP)
+	defer runcProcess.Signal(syscall.SIGCONT)
+
+	pids := map[int]bool{runcProcess.Pid: true}
+	for range maxKillScans {
+		found, err := findSubprocesses(pids)
 		if err != nil {
-			if os.IsNotExist(err) {
-				select {
-				case <-ctx.Done():
-					return errors.New("context cancelled before runc wrote pidfile")
-				case <-time.After(10 * time.Millisecond):
-					continue
-				}
-			}
-			return errors.Wrap(err, "failed to read pidfile from runc")
+			return nil, err
 		}
-		break
+
+		// if runc has exited then its pid can belong to another process
+		err = runcProcess.Signal(syscall.Signal(0))
+		if err != nil {
+			return nil, errors.Wrap(err, "runc has exited")
+		}
+
+		if len(found) == 0 {
+			break
+		}
+
+		for _, stat := range found {
+			err := syscall.Kill(stat.PID, syscall.SIGKILL)
+			if err != nil && !errors.Is(err, syscall.ESRCH) {
+				return nil, errors.Wrapf(err, "failed to kill process %d", stat.PID)
+			}
+		}
+
+		killed = append(killed, found...)
 	}
-	pid, err := strconv.Atoi(string(pidData))
+
+	return killed, nil
+}
+
+// findSubprocesses returns the processes below those in pids that are not in
+// pids yet, and adds them. A background process of `runc exec` that has lost its
+// parent is not below runc anymore. Only its session still leads to it, so a
+// daemon with a session of its own is not found
+func findSubprocesses(pids map[int]bool) (found []procfs.ProcStat, err error) {
+	procs, err := procfs.AllProcs()
 	if err != nil {
-		return errors.Wrap(err, "read invalid pid from pidfile")
+		return nil, errors.WithStack(err)
 	}
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		// error only possible on non-unix hosts
-		return errors.Wrapf(err, "failed to find process for pid %d from pidfile", pid)
+
+	var stats []procfs.ProcStat
+	for _, proc := range procs {
+		stat, err := proc.Stat()
+		if err != nil {
+			continue // exited in the meantime
+		}
+
+		stats = append(stats, stat)
 	}
-	defer process.Release()
-	return process.Signal(syscall.SIGKILL)
+
+	for size := 0; size < len(pids); {
+		size = len(pids)
+		for _, stat := range stats {
+			if !pids[stat.PID] && (pids[stat.PPID] || pids[stat.Session]) {
+				pids[stat.PID] = true
+				found = append(found, stat)
+			}
+		}
+	}
+
+	return found, nil
+}
+
+// isRunning returns false for a zombie. A process whose main thread has exited
+// looks like one as well, but it still has other threads
+func isRunning(stat procfs.ProcStat) bool {
+	return stat.State != "Z" || stat.NumThreads > 1
 }
 
 // procHandle is to track the process so we can send signals to it
@@ -667,6 +770,7 @@ type procHandle struct {
 	monitorProcess *os.Process
 	ready          chan struct{}
 	ended          chan struct{}
+	killDone       chan struct{}
 	shutdown       func(error)
 	// this only used when the request context is canceled and we need
 	// to kill the in-container process.
@@ -677,7 +781,8 @@ type procHandle struct {
 // on ctx.Done the in-container process will receive a SIGKILL.  The returned
 // context should be used for the go-runc.(Run|Exec) invocations.  The returned
 // context will only be canceled in the case where the request context is
-// canceled and we are unable to send the SIGKILL to the in-container process.
+// canceled and we are unable to send the SIGKILL to the in-container process,
+// or runc does not exit after it.
 // The goal is to allow for runc to gracefully shutdown when the request context
 // is cancelled.
 func runcProcessHandle(ctx context.Context, killer procKiller) (*procHandle, context.Context) {
@@ -685,6 +790,7 @@ func runcProcessHandle(ctx context.Context, killer procKiller) (*procHandle, con
 	p := &procHandle{
 		ready:    make(chan struct{}),
 		ended:    make(chan struct{}),
+		killDone: make(chan struct{}),
 		shutdown: cancel,
 		killer:   killer,
 	}
@@ -692,6 +798,7 @@ func runcProcessHandle(ctx context.Context, killer procKiller) (*procHandle, con
 	runcCtx = bklog.WithLogger(runcCtx, bklog.G(ctx))
 
 	go func() {
+		defer close(p.killDone)
 		// Wait for pid
 		select {
 		case <-p.ended:
@@ -719,6 +826,7 @@ func runcProcessHandle(ctx context.Context, killer procKiller) (*procHandle, con
 // Release will free resources with a procHandle.
 func (p *procHandle) Release() {
 	close(p.ended)
+	<-p.killDone // a kill still uses monitorProcess
 	if p.monitorProcess != nil {
 		p.monitorProcess.Release()
 	}
@@ -792,7 +900,7 @@ func handleSignals(ctx context.Context, runcProcess *procHandle, signals <-chan 
 			if sig == syscall.SIGKILL {
 				// never send SIGKILL directly to runc, it needs to go to the
 				// process in-container
-				if err := runcProcess.killer.Kill(ctx); err != nil {
+				if err := runcProcess.killer.Kill(ctx, runcProcess.monitorProcess); err != nil {
 					return err
 				}
 				continue
@@ -805,7 +913,16 @@ func handleSignals(ctx context.Context, runcProcess *procHandle, signals <-chan 
 	}
 }
 
-const killWaitDelay = 50 * time.Millisecond
+const (
+	killWaitDelay = 50 * time.Millisecond
+	// killWaitTimeout limits the wait for runc when nothing below it is running
+	// anymore. It does not exit while anybody holds the output of the container
+	// open, and that can be a process that we did not find
+	killWaitTimeout = 10 * time.Second
+	// maxKillScans ends the search for new processes when one replaces itself
+	// faster than we find it
+	maxKillScans = 10
+)
 
 func doKillProc(ctx context.Context, p *procHandle) error {
 	// Attempt to kill the process normally.
@@ -813,7 +930,7 @@ func doKillProc(ctx context.Context, p *procHandle) error {
 		didSucceed := true
 
 		killCtx, timeout := context.WithTimeoutCause(context.WithoutCancel(ctx), 7*time.Second, errors.WithStack(context.DeadlineExceeded))
-		if err := p.killer.Kill(killCtx); err != nil {
+		if err := p.killer.Kill(killCtx, p.monitorProcess); err != nil {
 			if contextErr := context.Cause(ctx); contextErr != nil {
 				timeout()
 				return contextErr
@@ -845,8 +962,32 @@ func doKillProc(ctx context.Context, p *procHandle) error {
 		bklog.G(ctx).Warnf("container id %s is taking a long time to exit after kill", p.killer.id)
 	}
 
-	// We have warned about the slow exit. Just wait for it to exit instead of spamming the logs.
-	<-p.ended
-	bklog.G(ctx).Warnf("container id %s took %s to exit", p.killer.id, time.Since(start))
-	return nil
+	// We have warned about the slow exit, do not spam the logs.
+	for {
+		select {
+		case <-p.ended:
+			bklog.G(ctx).Warnf("container id %s took %s to exit", p.killer.id, time.Since(start))
+			return nil
+		case <-time.After(killWaitTimeout):
+		}
+
+		killed, err := killProcessTree(p.monitorProcess)
+		if err != nil {
+			return err
+		}
+
+		// a process that is still running can be waiting for a disk. Zombies do
+		// not count, runc only reaps them until its own process has exited
+		if slices.ContainsFunc(killed, isRunning) {
+			continue
+		}
+
+		select {
+		case <-p.ended: // runc has just reaped its own process
+			return nil
+		case <-time.After(killWaitDelay):
+			bklog.G(ctx).Warnf("container id %s did not exit after kill, killing runc", p.killer.id)
+			return errors.Errorf("container id %s did not exit after kill", p.killer.id)
+		}
+	}
 }

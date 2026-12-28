@@ -28,7 +28,7 @@ func updateRuncFieldsForHostOS(runtime *runc.Runc) {
 }
 
 func (w *runcExecutor) run(ctx context.Context, id, bundle string, process executor.ProcessInfo, started func(), keep bool) error {
-	killer := newRunProcKiller(w.runc, id)
+	killer := newRunProcKiller(w.runc, id, bundle, w.processMode)
 	return w.callWithIO(ctx, process, started, killer, func(ctx context.Context, started chan<- int, io runc.IO, pidfile string) error {
 		extraArgs := []string{}
 		if keep {
@@ -42,6 +42,7 @@ func (w *runcExecutor) run(ctx context.Context, id, bundle string, process execu
 			NoNewKeyring: w.processMode == oci.NoProcessSandbox,
 			Started:      started,
 			IO:           io,
+			PidFile:      pidfile,
 			ExtraArgs:    extraArgs,
 		})
 		return err

@@ -3,12 +3,15 @@
 package runc
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,6 +28,7 @@ import (
 	"github.com/moby/buildkit/util/network/netproviders"
 	"github.com/moby/buildkit/worker/base"
 	"github.com/moby/buildkit/worker/tests"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,6 +38,10 @@ func TestMain(m *testing.M) {
 }
 
 func newWorkerOpt(t *testing.T, processMode oci.ProcessMode) base.WorkerOpt {
+	return newWorkerOptWithBinary(t, processMode, false, "")
+}
+
+func newWorkerOptWithBinary(t *testing.T, processMode oci.ProcessMode, rootless bool, binary string) base.WorkerOpt {
 	tmpdir := t.TempDir()
 
 	snFactory := SnapshotterFactory{
@@ -42,8 +50,7 @@ func newWorkerOpt(t *testing.T, processMode oci.ProcessMode) base.WorkerOpt {
 			return overlay.NewSnapshotter(root)
 		},
 	}
-	rootless := false
-	workerOpt, err := NewWorkerOpt(tmpdir, snFactory, rootless, processMode, nil, nil, netproviders.Opt{Mode: "host"}, nil, "", "", false, nil, "", "", nil)
+	workerOpt, err := NewWorkerOpt(tmpdir, snFactory, rootless, processMode, nil, nil, netproviders.Opt{Mode: "host"}, nil, binary, "", false, nil, "", "", nil)
 	require.NoError(t, err)
 
 	return workerOpt
@@ -271,6 +278,185 @@ func TestRuncWorkerCancel(t *testing.T) {
 	require.NoError(t, err)
 
 	tests.TestWorkerCancel(t, w)
+}
+
+func TestRuncWorkerCancelSubprocesses(t *testing.T) {
+	t.Parallel()
+	checkRequirement(t)
+
+	testCases := []struct {
+		name         string
+		exec         bool
+		killAtStart  bool
+		script       string
+		expectedErr  string
+		expectedLeft int
+	}{
+		{
+			name: "run with ongoing forks",
+			script: `
+				setsid sh -c 'touch /forks; for i in $(seq 1000); do sleep 600 & done' >/dev/null 2>&1 &
+				until [ -e /forks ]; do sleep 0.01; done
+				echo ready
+				exec sleep 600
+			`,
+			expectedErr: "exit code: 137",
+		},
+		{
+			name:        "run with exited init",
+			script:      "(sleep 0.5; echo ready; sleep 600) &",
+			expectedErr: "context canceled",
+		},
+		{
+			name:        "run with SIGKILL at start",
+			killAtStart: true,
+			script:      "sleep 600",
+			expectedErr: "exit code: 137",
+		},
+		{
+			name:        "exec",
+			exec:        true,
+			script:      "setsid sleep 600 & (sleep 600 &); sleep 0.5; echo ready; wait",
+			expectedErr: "exit code: 137",
+		},
+		{
+			name:        "exec with SIGKILL at start",
+			exec:        true,
+			killAtStart: true,
+			script:      "sleep 600",
+			expectedErr: "exit code: 137",
+		},
+		{
+			// the daemon is a child of the init process and ends with the container
+			name:         "exec with daemon",
+			exec:         true,
+			script:       "(setsid sleep 600 &); sleep 0.5; echo ready; sleep 600 & wait",
+			expectedErr:  "context canceled",
+			expectedLeft: 1,
+		},
+	}
+
+	for _, tt := range testCases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			workerOpt := newWorkerOpt(t, oci.ProcessSandbox)
+			if !tt.exec {
+				workerOpt = newWorkerOptWithBinary(t, oci.NoProcessSandbox, true, runcWithoutCgroups(t))
+			}
+
+			w, err := base.NewWorker(t.Context(), workerOpt)
+			require.NoError(t, err)
+
+			ctx := tests.NewCtx("buildkit-test")
+			sm, err := session.NewManager()
+			require.NoError(t, err)
+			snap := tests.NewBusyboxSourceSnapshot(ctx, t, w, sm)
+			root, err := w.CacheMgr.New(ctx, snap, nil)
+			require.NoError(t, err)
+
+			id := identity.NewID()
+			env := "TEST_ID=" + identity.NewID()
+			stdoutR, stdoutW := io.Pipe()
+			signals := make(chan syscall.Signal, 1)
+			process := executor.ProcessInfo{
+				Meta: executor.Meta{
+					Args: []string{"/bin/sh", "-c", tt.script},
+					Cwd:  "/",
+					Env:  []string{"PATH=/bin", env},
+				},
+				Stdout: stdoutW,
+				Signal: signals,
+			}
+
+			start := func(ctx context.Context) error {
+				_, err := w.WorkerOpt.Executor.Run(ctx, id, execMount(root, false), nil, process, nil)
+				return err
+			}
+
+			if tt.exec {
+				containerCtx, stopContainer := context.WithCancelCause(ctx)
+				started := make(chan struct{})
+				stopped := make(chan struct{})
+				container := executor.ProcessInfo{
+					Meta: executor.Meta{
+						Args: []string{"/bin/sleep", "600"},
+						Cwd:  "/",
+					},
+				}
+				go func() {
+					defer close(stopped)
+					w.WorkerOpt.Executor.Run(containerCtx, id, execMount(root, false), nil, container, started)
+				}()
+				defer func() {
+					stopContainer(errors.WithStack(context.Canceled))
+					<-stopped
+				}()
+				<-started
+
+				start = func(ctx context.Context) error {
+					return w.WorkerOpt.Executor.Exec(ctx, id, process)
+				}
+			}
+
+			if tt.killAtStart {
+				signals <- syscall.SIGKILL
+			}
+
+			ctx, cancel := context.WithCancelCause(ctx)
+			defer cancel(errors.WithStack(context.Canceled))
+			done := make(chan error, 1)
+			go func() {
+				err := start(ctx)
+				stdoutW.CloseWithError(err)
+				done <- err
+			}()
+			if !tt.killAtStart {
+				_, err = bufio.NewReader(stdoutR).ReadString('\n')
+				require.NoError(t, err)
+				cancel(errors.WithStack(context.Canceled))
+			}
+
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, tt.expectedErr)
+			case <-time.After(30 * time.Second):
+				t.Fatal("timeout waiting for the process to return after kill")
+			}
+
+			require.Eventually(t, func() bool {
+				return countProcesses(env) == tt.expectedLeft
+			}, 10*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+// runcWithoutCgroups returns the path of a runc that can not write to cgroups,
+// as in rootless mode. With them `runc kill` alone ends all processes
+func runcWithoutCgroups(t *testing.T) string {
+	script := `#!/bin/sh
+exec unshare -m sh -c '
+mount -o remount,bind,ro none /sys/fs/cgroup &&
+exec "$(command -v buildkit-runc || command -v runc)" --rootless=true "$@"
+' sh "$@"
+`
+	path := filepath.Join(t.TempDir(), "runc")
+	err := os.WriteFile(path, []byte(script), 0o755) //nolint:gosec // it gets executed
+	require.NoError(t, err)
+	return path
+}
+
+// countProcesses returns how many processes have env in their environment
+func countProcesses(env string) (count int) {
+	paths, _ := filepath.Glob("/proc/[0-9]*/environ")
+	for _, path := range paths {
+		dt, err := os.ReadFile(path)
+		if err == nil && bytes.Contains(dt, []byte(env)) {
+			count++
+		}
+	}
+
+	return count
 }
 
 func execMount(m cache.Mountable, readonly bool) executor.Mount {
