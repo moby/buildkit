@@ -290,9 +290,10 @@ func (e *exporter) Finalize(ctx context.Context) (map[string]string, error) {
 					if err != nil {
 						return layerDone(errors.Wrap(err, "error reading layer blob from provider"))
 					}
-					defer ra.Close()
-					if err := e.s3Client.saveMutableAt(groupCtx, key, &nopCloserSectionReader{io.NewSectionReader(ra, 0, ra.Size())}); err != nil {
-						return layerDone(errors.Wrap(err, "error writing layer blob"))
+					saveErr := e.s3Client.saveMutableAt(groupCtx, key, &nopCloserSectionReader{io.NewSectionReader(ra, 0, ra.Size())})
+					_ = ra.Close()
+					if saveErr != nil {
+						return layerDone(errors.Wrap(saveErr, "error writing layer blob"))
 					}
 					layerDone(nil)
 				}
