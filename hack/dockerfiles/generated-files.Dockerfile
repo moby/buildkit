@@ -6,7 +6,7 @@ ARG DEBIAN_VERSION=trixie
 # renovate: datasource=github-releases depName=protocolbuffers/protobuf
 ARG PROTOC_VERSION=37.0
 # renovate: datasource=github-digest depName=googleapis/googleapis branch=master
-ARG PROTOC_GOOGLEAPIS_VERSION=2af421884dd468d565137215c946ebe4e245ae26
+ARG PROTOC_GOOGLEAPIS_VERSION=376e6be375320fe2b5c3539e2de10752406fff4b
 
 # protoc is dynamically linked to glibc so can't use alpine base
 
